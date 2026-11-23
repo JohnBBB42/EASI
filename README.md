@@ -2,6 +2,23 @@
 
 Electrochemical program for data analysis
 
+## Run the desktop application
+
+Use Python 3.12 or newer. From the repository root on Windows:
+
+```powershell
+py -3.12 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -e .
+.\.venv\Scripts\python.exe -m electrochemical_methods.EASI
+```
+
+Choose CV, DPV, or EIS analysis, import a measurement file, and click **Run Analysis**.
+CV and EIS accept PalmSens `.pssession`, CSV, and Excel files and provide a separate
+**Save Results** button for PDF plots and CSV results. DPV exports Excel workbooks,
+including deconvolution results when available.
+
+The desktop application is separate from the Django and Streamlit web interfaces.
+
 ## To do
 - Amperometry
 - create better user interfae

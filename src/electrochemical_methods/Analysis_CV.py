@@ -2,7 +2,7 @@ import os
 import sys
 import pylab as p
 import numpy as np
-from electrochemical_methods.basics import Load_data, Table, getFilepath
+#from electrochemical_methods.basics import Load_data, Table, getFilepath
 import matplotlib.pyplot as plt
 import matplotlib.ticker as mtick
 from sklearn.metrics import r2_score
@@ -16,30 +16,46 @@ def Analysis_CV(
     scan_column=0,
     scan_number=1,
     linreg_start_index=15,
-    r2_accept_value=0.90,
+    r2_accept_value=0.90,   # currently unused (kept for API compatibility)
     potential_unit="V",
     current_unit="A",
     num_decimals=3,
-    saving_folder="."
+    saving_folder=None,     # <-- CHANGED: optional (None = don't save)
+    save_filename=None,     # <-- NEW: custom filename when saving
+    show_plot=True,         # <-- NEW: show plot now?
+    return_fig=True         # <-- NEW: return fig handle?
 ):
     """
     Single-File Approach:
-      - 'df' is a user-loaded DataFrame (headerless).
-      - 'values_row_start' determines which row to start from. 2 => skip 1 line
+      - 'df' is a user-loaded DataFrame (headerless or parsed).
+      - 'values_row_start' determines which row to start from. 2 => skip 1 line.
       - 'potential_column', 'current_column', 'scan_column' are 1-based columns
          (0 means 'no scan column used').
       - If 'scan_column'>0 => filter df by (df[scan_column-1] == scan_number).
-      - Plot baseline, table, and 'all in one' plot, saving them as PDF to saving_folder.
+
+    New behavior:
+      - Saves ONLY if saving_folder is not None.
+      - Shows plot ONLY if show_plot=True.
+      - Returns fig/ax if return_fig=True so GUI can save later.
     """
 
-    import pylab as p
+    import os
+    import numpy as np
+    import matplotlib.pyplot as plt
+    from sklearn.linear_model import LinearRegression
+
     font_size = 14
 
-    # Trim rows if user wants to skip the first few lines
-    df = df.iloc[values_row_start-1:].copy()
+    # -----------------------------
+    # 0) Trim rows if user wants to skip the first few lines
+    # -----------------------------
+    df = df.iloc[values_row_start - 1:].copy()
     df.columns = range(df.shape[1])  # rename columns to 0,1,2,...
 
-    # If scan_column > 0, filter on scan_number
+    # -----------------------------
+    # 1) If scan_column > 0, filter on scan_number
+    # -----------------------------
+    scan_column = int(scan_column) if scan_column is not None else 0
     if scan_column > 0:
         sc_idx = scan_column - 1
         df = df[df.iloc[:, sc_idx] == scan_number].reset_index(drop=True)
@@ -47,83 +63,86 @@ def Analysis_CV(
     if df.empty:
         raise ValueError("No data left after applying row_start/scan filter.")
 
-    #----------------------------------
-    # 1) We'll define the 'Peak_finder' function
-    #----------------------------------
-    def Peak_finder(Data, LinReg_start_index, R2_accept_value, Scan_number):
-        upperPeak_index = Data.iloc[:,1].idxmax()
-        lowerPeak_index = Data.iloc[:,1].idxmin()
+    # -----------------------------
+    # 2) Reorder columns so potential is col0 and current is col1
+    # -----------------------------
+    xcol = int(potential_column) - 1
+    ycol = int(current_column) - 1
 
-        x_upperPeak = Data.iloc[upperPeak_index, 0]
-        y_upperPeak = Data.iloc[upperPeak_index, 1]
-        x_lowerPeak = Data.iloc[lowerPeak_index, 0]
-        y_lowerPeak = Data.iloc[lowerPeak_index, 1]
+    if xcol != 0 or ycol != 1:
+        df = df[[xcol, ycol] + [c for c in df.columns if c not in [xcol, ycol]]]
 
-        max_potential = Data.iloc[:,0].idxmax()
-        min_potential = Data.iloc[:,0].idxmin()
+    # Now: df.iloc[:,0] = potential, df.iloc[:,1] = current
+
+    # -----------------------------
+    # 3) Peak finder (baseline-corrected peak heights)
+    # -----------------------------
+    def Peak_finder(Data, LinReg_start_index):
+        upperPeak_index = Data.iloc[:, 1].astype(float).idxmax()
+        lowerPeak_index = Data.iloc[:, 1].astype(float).idxmin()
+
+        x_upperPeak = float(Data.iloc[upperPeak_index, 0])
+        y_upperPeak = float(Data.iloc[upperPeak_index, 1])
+        x_lowerPeak = float(Data.iloc[lowerPeak_index, 0])
+        y_lowerPeak = float(Data.iloc[lowerPeak_index, 1])
+
+        max_potential = Data.iloc[:, 0].astype(float).idxmax()
+        min_potential = Data.iloc[:, 0].astype(float).idxmin()
 
         def safe_baseline(idx_peak, idx_extreme):
-            # clamp indices
             nrows = len(Data)
-            idx_peak    = max(0, min(idx_peak, nrows-1))
-            idx_extreme = max(0, min(idx_extreme, nrows-1))
+            idx_peak = max(0, min(int(idx_peak), nrows - 1))
+            idx_extreme = max(0, min(int(idx_extreme), nrows - 1))
 
-            start = min(idx_peak, idx_extreme) + LinReg_start_index
-            end   = max(idx_peak, idx_extreme) + 100
-            if start < 0: start = 0
-            if end   > nrows: end = nrows
+            start = min(idx_peak, idx_extreme) + int(LinReg_start_index)
+            end = max(idx_peak, idx_extreme) + 100
+
+            start = max(0, start)
+            end = min(nrows, end)
+
             if start >= end:
-                return np.zeros(nrows)  # fallback
+                return np.zeros(nrows, dtype=float)
 
-            x_lin = Data.iloc[start:end, 0].values.reshape(-1,1)
-            y_lin = Data.iloc[start:end, 1].values.reshape(-1,1)
+            x_lin = Data.iloc[start:end, 0].astype(float).values.reshape(-1, 1)
+            y_lin = Data.iloc[start:end, 1].astype(float).values.reshape(-1, 1)
 
             fit = LinearRegression().fit(x_lin, y_lin)
-            y_pred = fit.intercept_ + fit.coef_[0]*Data.iloc[:,0]
-            return y_pred
+            y_pred = fit.intercept_ + fit.coef_[0] * Data.iloc[:, 0].astype(float).values
+            return np.asarray(y_pred, dtype=float)
 
-        y_pred1 = safe_baseline(upperPeak_index, max_potential)
-        y_pred2 = safe_baseline(lowerPeak_index, min_potential)
+        y_pred_up = safe_baseline(upperPeak_index, max_potential)
+        y_pred_low = safe_baseline(lowerPeak_index, min_potential)
 
-        y_upperPeak_baseline = y_pred1[upperPeak_index]
-        y_lowerPeak_baseline = y_pred2[lowerPeak_index]
+        y_upperPeak_baseline = float(y_pred_up[upperPeak_index])
+        y_lowerPeak_baseline = float(y_pred_low[lowerPeak_index])
 
         return (
-            y_pred1, y_pred2,
+            y_pred_up, y_pred_low,
             x_upperPeak, y_upperPeak,
             x_lowerPeak, y_lowerPeak,
             y_upperPeak_baseline, y_lowerPeak_baseline
         )
 
-    #----------------------------------
-    # 2) Single-file approach => we do everything in one pass
-    #----------------------------------
-    # columns are potential_column-1 for x, current_column-1 for y
-    xcol = potential_column - 1
-    ycol = current_column - 1
-
-    # We'll rename them so it's consistent with the old code: 0 => potential, 1 => current
-    # if xcol != 0 or ycol != 1, we reorder columns
-    if xcol != 0 or ycol != 1:
-        df = df[[xcol, ycol] + [c for c in df.columns if c not in [xcol, ycol]]]
-
-    # Now the potential is in df.iloc[:,0], current in df.iloc[:,1]
-    # Let's do the analysis
-    dec_fmt = '.' + '%s' % +num_decimals + 'g'
-
-    # 2a) Baseline + peaks
     y_pred1, y_pred2, x_up, y_up, x_low, y_low, up_base, low_base = Peak_finder(
-        df, linreg_start_index, r2_accept_value, scan_number
+        df, linreg_start_index
     )
 
-    # 2b) Plot (single-file baseline)
-    fig = plt.figure()
-    ax = fig.add_subplot(1,1,1)
-    ax.plot(df.iloc[:,0], df.iloc[:,1], label=f"Scan: {scan_number}")
-    ax.plot(df.iloc[:,0], y_pred1, color='green')
-    ax.plot(df.iloc[:,0], y_pred2, color='grey')
+    # baseline-corrected peak currents (these are your "peak heights")
+    i_pa = float(y_up - up_base)
+    i_pc = float(y_low - low_base)
+    dE = float(abs(x_up - x_low))
 
-    # arrows
+    # -----------------------------
+    # 4) Plot
+    # -----------------------------
+    fig = plt.figure()
+    ax = fig.add_subplot(1, 1, 1)
+
+    ax.plot(df.iloc[:, 0], df.iloc[:, 1], label=f"Scan: {scan_number}")
+    ax.plot(df.iloc[:, 0], y_pred1, color="green")
+    ax.plot(df.iloc[:, 0], y_pred2, color="grey")
+
+    # arrows show baseline-corrected peak heights
     ax.arrow(
         x_up, y_up,
         0, (up_base - y_up),
@@ -142,33 +161,51 @@ def Analysis_CV(
     ax.set_title(
         "Cyclic Voltammetry\n"
         + f"Oxidation peak: E_pa={x_up:.{num_decimals}g}{potential_unit}, "
-          f"i_pa={(y_up - up_base):.{num_decimals}g}{current_unit}\n"
+          f"i_pa={i_pa:.{num_decimals}g}{current_unit}\n"
         + f"Reduction peak: E_pc={x_low:.{num_decimals}g}{potential_unit}, "
-          f"i_pc={(y_low - low_base):.{num_decimals}g}{current_unit}",
+          f"i_pc={i_pc:.{num_decimals}g}{current_unit}",
         fontsize=font_size
     )
     ax.legend()
     plt.tight_layout()
 
-    baseline_plot = os.path.join(saving_folder, f"CV_analysis_scan_{scan_number}.pdf")
-    plt.savefig(baseline_plot)
-    plt.show()
+    # -----------------------------
+    # 5) Save ONLY if asked
+    # -----------------------------
+    plot_path = None
+    if saving_folder:
+        os.makedirs(saving_folder, exist_ok=True)
+        if save_filename is None:
+            save_filename = f"CV_analysis_scan_{scan_number}.pdf"
+        plot_path = os.path.join(saving_folder, save_filename)
+        fig.savefig(plot_path, bbox_inches="tight")
 
-    # 2c) Print summary
-    print("=== CV Analysis Summary ===")
-    dE = abs(x_up - x_low)
-    print(f"E_pa={x_up}, E_pc={x_low}, ΔE={dE}")
-    print(f"i_pa={y_up-up_base}, i_pc={y_low-low_base}")
+    # -----------------------------
+    # 6) Show ONLY if asked
+    # -----------------------------
+    if show_plot:
+        plt.show()
 
-    # 2d) If you want a table or all-in-one plot, add them here.
-    # We'll skip since this is single-file. (Add your Table code if needed.)
+    # If caller doesn't want the figure kept alive, close it
+    if not return_fig:
+        plt.close(fig)
+        fig = None
+        ax = None
 
-    # Return a dictionary with the path (so the GUI can optionally re-save it).
+    # -----------------------------
+    # 7) Return results
+    # -----------------------------
     return {
-        "plot_path": baseline_plot,
+        "plot_path": plot_path,
         "E_pa": x_up,
         "E_pc": x_low,
         "E_diff": dE,
-        "i_pa": (y_up - up_base),
-        "i_pc": (y_low - low_base)
+        "i_pa": i_pa,  # baseline-corrected oxidation peak current (peak height)
+        "i_pc": i_pc,  # baseline-corrected reduction peak current (peak height)
+        "raw_i_pa": float(y_up),
+        "raw_i_pc": float(y_low),
+        "baseline_pa": float(up_base),
+        "baseline_pc": float(low_base),
+        "fig": fig,
+        "ax": ax,
     }

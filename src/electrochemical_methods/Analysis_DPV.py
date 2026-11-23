@@ -233,6 +233,14 @@ def Analysis_DPV(file_path, blank_responses=None, metadata_fields=None, peak_reg
             baseline         = baseline_als(smoothed_current)
             adjusted_current = smoothed_current - baseline
 
+            # **Fallback:** If no peak regions specified and no peaks found, use the full signal’s max as a peak
+            if not peak_regions and (peaks.size == 0):
+                try:
+                    peak_idx = int(np.nanargmax(adjusted_current))
+                    peaks = np.array([peak_idx])
+                except ValueError:
+                    peaks = np.array([])
+
             # >>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>
             # KEEP A COPY **before** any window-mask so FWHM has full data
             orig_V    = voltage_data.copy()
@@ -244,16 +252,30 @@ def Analysis_DPV(file_path, blank_responses=None, metadata_fields=None, peak_reg
             # ------------------------------------------------------------------
             my_windows = None
             if peak_regions:
-                for key, win in peak_regions.items():        # let "UA" match "HX,Xan,UA"
-                    if key.lower() in row["Analytes"].lower():
-                        my_windows = win
+                normalized_regions = {str(key).strip().upper(): win for key, win in peak_regions.items()}
+                for global_key in ("ALL", "*", "GLOBAL"):
+                    if global_key in normalized_regions:
+                        my_windows = normalized_regions[global_key]
                         break
+                else:
+                    for key, win in peak_regions.items():  # let "UA" match "HX,Xan,UA"
+                        if key.lower() in row["Analytes"].lower():
+                            my_windows = win
+                            break
 
             if my_windows:
                 peaks = np.array([
                     p for p in peaks
                     if any(lo <= orig_V[p] <= hi for lo, hi in my_windows)
                 ])
+
+            if my_windows and peaks.size == 0:
+                mask = np.logical_or.reduce([(orig_V >= lo) & (orig_V <= hi) for lo, hi in my_windows])
+                if mask.any():
+                    # index within masked segment
+                    idx_in_mask = int(np.nanargmax(orig_adj[mask]))
+                    # map back to original indices
+                    peaks = np.array([np.where(mask)[0][idx_in_mask]])
 
             # ------------------------------------------------------------------
             # write out results  (including NEW FWHM column)
