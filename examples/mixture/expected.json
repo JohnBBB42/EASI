@@ -1,0 +1,13 @@
+{
+  "synthetic": true,
+  "concentration_unit": "\u00b5M",
+  "reference_concentrations": [
+    50,
+    50
+  ],
+  "mixture_concentrations": [
+    30,
+    70
+  ],
+  "random_seed": 42
+}

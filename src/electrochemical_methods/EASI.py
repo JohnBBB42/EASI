@@ -7,9 +7,7 @@ Created on Fri Aug 21 14:11:08 2024
 #_____________________________
 
 # Tweaks and ideas
-# Have to import files after choosing interval
-# Choose range after import
-# Choose range before baseline correction
+# Have to import files after choosing interval - chose range after import # THIS I THINK WILL SOLVE MANE ISSUES
 # Results for specific graphs - DPV Analysis, LOD and T-test
 
 # Methods - Check
@@ -20,9 +18,8 @@ Created on Fri Aug 21 14:11:08 2024
 # Levenberg Marquardt and gaussian fitting for iteration
 
 # Important
-# Peak deconvolution - working on it - DONE
-# Residual vs potential(peak location) plot (points should be close to 0) - Bland-Altman plot - DONE
-# Baseline correction should be for each analyte - DONE
+# Peak deconvolution - working on it - DONE (maybe not)
+# Baseline correction should be for each analyte - DONE?
 # Take multiple pstrace files
 
 # Easy to do
@@ -55,17 +52,16 @@ import pandas as pd
 import tempfile
 import numpy as np
 import tkinter as tk
-from scipy.signal import find_peaks
 from collections import defaultdict
 from scipy import sparse
 from scipy.sparse.linalg import spsolve
 from scipy.stats import linregress
-from scipy.signal import find_peaks
 from scipy.optimize import curve_fit
+from scipy.signal import savgol_filter, find_peaks, peak_widths
 from datetime import datetime
 from tkinter import ttk
 import pandas as pd
-from tkinter import Button, END, Entry, Label, LabelFrame, OptionMenu, StringVar, messagebox, Toplevel, filedialog
+from tkinter import Button, END, Entry, Label, LabelFrame, OptionMenu, StringVar, messagebox, Toplevel, filedialog, simpledialog
 import hashlib
 from PIL import Image
 from matplotlib import pyplot as plt
@@ -74,6 +70,7 @@ from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 from electrochemical_methods.Analysis_CV import Analysis_CV
 from electrochemical_methods.Analysis_DPV import Analysis_DPV
 from electrochemical_methods.Analysis_EIS import Analysis_EIS
+from electrochemical_methods.Mixture_Analysis_App import MixtureAnalysisApp
 from electrochemical_methods.Plotting import Plots_all_imported
 # from electrochemical_methods.EASI_Plotting import (
 #     plot_data_array,
@@ -87,16 +84,20 @@ from electrochemical_methods.Plotting import Plots_all_imported
 #     toggle_all,
 # )
 
+
 class CVApp:
     def __init__(self, master):
         self.master = master
         master.title("CV Analysis")
-        master.geometry("500x300")
+        master.geometry("500x330")  # slightly taller for Save button
 
-        self.df = None                # We'll store the loaded DataFrame here
+        self.df = None
         self.filepath = None
 
-        # Dropdown for future expansions
+        self._is_pssession = False
+        self.cv_results = None      # <-- store last results (like EIS)
+        self._cv_args = None        # <-- store last analysis args for re-run fallback
+
         self.options = ["CV Analysis"]
         self.clicked = StringVar(value=self.options[0])
 
@@ -110,97 +111,408 @@ class CVApp:
 
         Button(master, text="Run Analysis", command=self.run_analysis).pack(pady=5)
 
+        # NEW: Save results button (like EIS)
+        self.save_button = Button(master, text="Save Results", command=self.save_results, state=tk.DISABLED)
+        self.save_button.pack(pady=5)
+
+
+    def load_pssession_cv(self, path: str):
+        """
+        Returns:
+            dfs    : list[pd.DataFrame]  each df has columns: Potential, Current
+            titles : list[str]           one title per curve (measurement title + curve index)
+        """
+        import json
+        import numpy as np
+        import pandas as pd
+
+        def get_ci(d, key, default=None):
+            """case-insensitive dict get"""
+            if not isinstance(d, dict):
+                return default
+            if key in d:
+                return d[key]
+            lk = key.lower()
+            for k in d.keys():
+                if str(k).lower() == lk:
+                    return d[k]
+            return default
+
+        def to_float_array(obj):
+            """
+            Handles PalmSens styles:
+            - [1,2,3]
+            - [{"v":1.0},{"v":2.0},...]
+            - [{"V":1.0},{"V":2.0},...]
+            - {"DataValues":[{"v":...}, ...]}
+            """
+            if obj is None:
+                return None
+
+            # unwrap AxisDataArray-like dicts
+            if isinstance(obj, dict):
+                dv = get_ci(obj, "DataValues") or get_ci(obj, "datavalues")
+                if dv is not None:
+                    obj = dv
+
+            if isinstance(obj, list):
+                if len(obj) == 0:
+                    return np.array([], dtype=float)
+
+                # list of dicts
+                if isinstance(obj[0], dict):
+                    out = []
+                    for dct in obj:
+                        if not isinstance(dct, dict):
+                            return None
+                        if "v" in dct:
+                            out.append(float(dct["v"]))
+                        elif "V" in dct:
+                            out.append(float(dct["V"]))
+                        else:
+                            # fallback: first numeric value in dict
+                            found = False
+                            for vv in dct.values():
+                                try:
+                                    out.append(float(vv))
+                                    found = True
+                                    break
+                                except Exception:
+                                    pass
+                            if not found:
+                                return None
+                    return np.array(out, dtype=float)
+
+                # list of numerics
+                try:
+                    return np.array(obj, dtype=float)
+                except Exception:
+                    return None
+
+            # scalar / unknown
+            try:
+                return np.array(obj, dtype=float)
+            except Exception:
+                return None
+
+        def extract_from_values(container, want: str):
+            """
+            Some session formats store signals like:
+            container["Values"] = [{"Description":"Potential","DataValues":[{"v":...},...]}, ...]
+            want: "potential" or "current"
+            """
+            if not isinstance(container, dict):
+                return None
+
+            values = get_ci(container, "Values") or get_ci(container, "values") or []
+            if not isinstance(values, list):
+                return None
+
+            if want == "potential":
+                needles = ["potential", "voltage"]
+            else:
+                needles = ["current"]
+
+            for v in values:
+                desc = (get_ci(v, "Description") or get_ci(v, "description") or "")
+                desc_l = str(desc).lower()
+                if any(n in desc_l for n in needles):
+                    arr = get_ci(v, "DataValues") or get_ci(v, "datavalues")
+                    arr = to_float_array(arr)
+                    if arr is not None and len(arr) > 0:
+                        return arr
+            return None
+
+        # --- read UTF-16 and extract JSON blob ---
+        with open(path, "r", encoding="utf-16") as fh:
+            txt = fh.read()
+
+        l = txt.find("{")
+        if l < 0:
+            raise ValueError("Cannot locate JSON start in session file")
+
+        depth, r = 0, None
+        for i, ch in enumerate(txt[l:], l):
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+            if depth == 0:
+                r = i
+                break
+        if r is None:
+            raise ValueError("Cannot locate JSON end in session file")
+
+        sess = json.loads(txt[l:r + 1])
+        measurements = get_ci(sess, "Measurements") or get_ci(sess, "measurements") or []
+
+        dfs, titles = [], []
+
+        for meas in measurements:
+            title = get_ci(meas, "Title") or get_ci(meas, "title") or "CV"
+
+            curves = (
+                get_ci(meas, "Curves")
+                or get_ci(meas, "curves")
+                or get_ci(meas, "CurveList")
+                or get_ci(meas, "curvelist")
+                or []
+            )
+            if not isinstance(curves, list):
+                curves = []
+
+            for j, curve in enumerate(curves, start=1):
+                X = Y = None
+
+                # ---- 1) RawDataArray: X/Y or Potential/Current ----
+                raw = get_ci(curve, "RawDataArray") or get_ci(curve, "rawdataarray")
+                if isinstance(raw, dict):
+                    X = (
+                        get_ci(raw, "X") or get_ci(raw, "x")
+                        or get_ci(raw, "Potential") or get_ci(raw, "potential")
+                        or get_ci(raw, "E") or get_ci(raw, "e")
+                    )
+                    Y = (
+                        get_ci(raw, "Y") or get_ci(raw, "y")
+                        or get_ci(raw, "Current") or get_ci(raw, "current")
+                        or get_ci(raw, "I") or get_ci(raw, "i")
+                    )
+                    X = to_float_array(X)
+                    Y = to_float_array(Y)
+
+                # ---- 2) AxisDataArray: XAxisDataArray / YAxisDataArray ----
+                if X is None or Y is None or len(X) == 0 or len(X) != len(Y):
+                    X = to_float_array(get_ci(curve, "XAxisDataArray") or get_ci(curve, "xaxisdataarray"))
+                    Y = to_float_array(get_ci(curve, "YAxisDataArray") or get_ci(curve, "yaxisdataarray"))
+
+                # ---- 3) Values list with Descriptions (try curve, then measurement) ----
+                if X is None or Y is None or len(X) == 0 or len(X) != len(Y):
+                    X = extract_from_values(curve, "potential")
+                    if X is None:
+                        X = extract_from_values(meas, "potential")
+                    Y = extract_from_values(curve, "current")
+                    if Y is None:
+                        Y = extract_from_values(meas, "current")
+
+                # validate
+                if X is None or Y is None:
+                    continue
+                if len(X) == 0 or len(Y) == 0 or len(X) != len(Y):
+                    continue
+
+                df = pd.DataFrame({"Potential": X, "Current": Y})
+                dfs.append(df)
+                titles.append(f"{title} | curve {j}")
+
+        if not dfs:
+            example_keys = []
+            if measurements and isinstance(measurements[0], dict):
+                example_keys = list(measurements[0].keys())[:25]
+            raise ValueError(
+                "No CV curves found in session. Tried RawDataArray.(X/Y, Potential/Current), "
+                "XAxisDataArray/YAxisDataArray, and Values[*].{Description,DataValues}. "
+                f"First measurement keys: {example_keys}"
+            )
+
+        return dfs, titles
+
+
     def import_file(self):
-        """
-        Prompt user for a single CSV or Excel, load into self.df exactly once.
-        No headers are assumed. If your file has a header row, adjust as needed.
-        """
+        import os
+        import pandas as pd
+        from tkinter import messagebox, filedialog, Toplevel, Listbox, Button
+
         self.filepath = filedialog.askopenfilename(
-            filetypes=[("CSV files", "*.csv"), ("Excel files", "*.xlsx;*.xls")]
+            filetypes=[
+                ("PalmSens session", "*.pssession"),
+                ("CSV files", "*.csv"),
+                ("Excel files", "*.xlsx;*.xls"),
+                ("All files", "*.*"),
+            ]
         )
         if not self.filepath:
             return
 
         self.file_label.config(text=self.filepath)
+        ext = os.path.splitext(self.filepath)[1].lower()
 
-        # Attempt to load
         try:
-            if self.filepath.lower().endswith(".csv"):
-                # If the file actually has a header row, remove 'header=None'
+            if ext == ".pssession":
+                dfs, titles = self.load_pssession_cv(self.filepath)
+                self._is_pssession = True
+
+                # If only one curve, just use it
+                if len(dfs) == 1:
+                    self.df = dfs[0]
+                    self.file_label.config(text=f"{self.filepath}  |  {titles[0]}")
+                    return
+
+                # Otherwise: picker window
+                chosen = {"i": 0}
+                win = Toplevel(self.master)
+                win.title("Select CV curve in session")
+
+                lb = Listbox(win, width=80, height=min(20, len(titles)))
+                for i, t in enumerate(titles):
+                    lb.insert("end", f"{i+1}: {t}")
+                lb.selection_set(0)
+                lb.pack(padx=10, pady=10, fill="both", expand=True)
+
+                def on_ok():
+                    sel = lb.curselection()
+                    if sel:
+                        chosen["i"] = int(sel[0])
+                    win.destroy()
+
+                Button(win, text="Use selected", command=on_ok).pack(pady=10)
+                win.grab_set()
+                win.wait_window()
+
+                self.df = dfs[chosen["i"]]
+                self.file_label.config(text=f"{self.filepath}  |  {titles[chosen['i']]}")
+
+            elif ext == ".csv":
+                self._is_pssession = False
                 self.df = pd.read_csv(self.filepath, header=None)
+
             else:
+                self._is_pssession = False
                 self.df = pd.read_excel(self.filepath, header=None)
+
         except Exception as e:
             messagebox.showerror("File Error", f"Could not read file: {e}")
             self.df = None
 
     def run_analysis(self):
-        """
-        Called when user clicks 'Run Analysis':
-          1) Check if df is loaded
-          2) Auto-detect columns
-          3) Ask user for a folder to save all results
-          4) Call analysis
-        """
+        from tkinter import messagebox
+
         if self.df is None or self.df.empty:
             messagebox.showwarning("No Data", "Please import a valid file first.")
             return
 
-        # Step 1: Auto-detect columns
-        # We'll do a simple approach:
-        #  - If df has at least 2 columns: col0=Potential, col1=Current
-        #  - If df has ≥3 columns, we assume col2=Scan
-        #  - Otherwise, error
-        num_cols = self.df.shape[1]
-        if num_cols < 2:
-            messagebox.showerror("Column Error", "Data must have at least 2 columns.")
-            return
+        # Decide parsing settings
+        if getattr(self, "_is_pssession", False):
+            values_row_start = 1
+            pot_col = 1
+            cur_col = 2
+            scan_col = 0
+            scan_number = 1
+        else:
+            num_cols = self.df.shape[1]
+            if num_cols < 2:
+                messagebox.showerror("Column Error", "Data must have at least 2 columns.")
+                return
 
-        pot_col = 1  # 1-based index for Analysis_CV
-        cur_col = 2
-        scan_col= 0  # default = 0 means 'no scan column used'
+            pot_col = 1
+            cur_col = 2
+            scan_col = 3 if num_cols >= 3 else 0
+            scan_number = 1
+            values_row_start = 2  # keep your existing behavior
 
-        if num_cols >= 3:
-            scan_col = 3  # 1-based index if we see there's a 3rd column
+        # store args so save_results can rerun if needed
+        self._cv_args = dict(
+            values_row_start=values_row_start,
+            potential_column=pot_col,
+            current_column=cur_col,
+            scan_column=scan_col,
+            scan_number=scan_number,
+            potential_unit="V",
+            current_unit="A",
+            num_decimals=3,
+        )
 
-        # Step 2: Ask user for a saving folder
-        saving_folder = filedialog.askdirectory(title="Select folder to save results")
-        if not saving_folder:
-            messagebox.showwarning("No Folder", "No folder selected, analysis canceled.")
-            return
-
-        # Step 3: Call the Analysis_CV function
         try:
-            # We'll pass the loaded df, plus we tell it row_start=1 if there's no header
-            # or row_start=2 if we want to skip the first row, etc.
-            # Adjust as needed. For now, we'll do row_start=1 if your data starts on row 1.
-            Analysis_CV(
-                df=self.df,             # DataFrame you already read
-                values_row_start=2,     # skip the header row
-                potential_column=1,     # A
-                current_column=3,       # C
-                scan_column=5,          # E
-                scan_number=1,          # must be an actual scan number in col E
-                linreg_start_index=15,
-                r2_accept_value=0.90,
-                potential_unit="V",
-                current_unit="A",
-                num_decimals=3,
-                saving_folder="."
+            # IMPORTANT: do NOT save here. Only show plot and keep fig.
+            self.cv_results = Analysis_CV(
+                df=self.df,
+                saving_folder=None,      # <-- don't ask user yet
+                show_plot=True,
+                return_fig=True,
+                **self._cv_args
             )
 
-            messagebox.showinfo("Success", "CV analysis completed successfully!")
+            self.save_button.config(state=tk.NORMAL)
+
+            messagebox.showinfo(
+                "Success",
+                "CV analysis done (plot shown).\n"
+                "You can now click 'Save Results'.\n\n"
+                f"E_pa={self.cv_results['E_pa']:.4g} V, i_pa={self.cv_results['i_pa']:.4g} A\n"
+                f"E_pc={self.cv_results['E_pc']:.4g} V, i_pc={self.cv_results['i_pc']:.4g} A"
+            )
+
         except Exception as e:
-            messagebox.showerror("Analysis Error", f"An error occurred: {e}")
+            messagebox.showerror("Analysis Error", f"CV analysis failed:\n{e}")
+            self.cv_results = None
+            self.save_button.config(state=tk.DISABLED)
+
+
+    def save_results(self):
+        import os
+        import csv
+        from tkinter import messagebox, filedialog, simpledialog
+
+        if not self.cv_results:
+            messagebox.showwarning("No Results", "Run the analysis first.")
+            return
+
+        save_dir = filedialog.askdirectory(title="Select folder to save CV results")
+        if not save_dir:
+            return
+
+        base_name = simpledialog.askstring("File name", "Enter a base file name (no extension):")
+        if not base_name:
+            return
+
+        pdf_path = os.path.join(save_dir, f"{base_name}_CV_plot.pdf")
+        csv_path = os.path.join(save_dir, f"{base_name}_CV_results.csv")
+
+        # 1) Save plot (use fig if we have it; otherwise rerun silently to regenerate fig)
+        fig = self.cv_results.get("fig", None)
+        if fig is None:
+            if not self._cv_args:
+                messagebox.showerror("Save Error", "Missing analysis parameters to regenerate plot.")
+                return
+            tmp = Analysis_CV(
+                df=self.df,
+                saving_folder=None,
+                show_plot=False,
+                return_fig=True,
+                **self._cv_args
+            )
+            fig = tmp.get("fig", None)
+
+        if fig is None:
+            messagebox.showerror("Save Error", "Could not obtain a figure to save.")
+            return
+
+        fig.savefig(pdf_path, bbox_inches="tight")
+
+        # 2) Save numeric results (csv)
+        with open(csv_path, "w", newline="", encoding="utf-8") as f:
+            w = csv.writer(f)
+            w.writerow(["Metric", "Value"])
+            w.writerow(["E_pa", self.cv_results.get("E_pa")])
+            w.writerow(["i_pa (baseline-corrected)", self.cv_results.get("i_pa")])
+            w.writerow(["E_pc", self.cv_results.get("E_pc")])
+            w.writerow(["i_pc (baseline-corrected)", self.cv_results.get("i_pc")])
+            w.writerow(["Delta_E", self.cv_results.get("E_diff")])
+
+        messagebox.showinfo("Saved", f"Saved:\n{pdf_path}\n{csv_path}")
+
+
 
 class EISApp:
     def __init__(self, master):
         self.master = master
         master.title("EIS Analysis")
-        master.geometry("500x300")
+        master.geometry("500x330")  # a bit taller for Save button
 
         self.df = None
         self.filepath = None
+
+        self.eis_results = None     # <-- NEW: store last analysis results
+        self.save_directory = None  # optional
 
         self.options = ["EIS Analysis"]
         self.clicked = StringVar(value=self.options[0])
@@ -215,70 +527,326 @@ class EISApp:
 
         Button(master, text="Run Analysis", command=self.run_analysis).pack(pady=5)
 
+        # NEW: Save results button (like DPV)
+        self.save_button = Button(master, text="Save Results", command=self.save_results, state=tk.DISABLED)
+        self.save_button.pack(pady=5)
+
+
+    def load_pssession_eis(self, path: str):
+        """
+        Returns:
+            dfs    : list[pd.DataFrame]  each df has columns: Index, Frequency, ZRe, ZIm
+            titles : list[str]           one title per dataset (measurement title)
+        """
+        import json
+        import numpy as np
+        import pandas as pd
+
+        def get_ci(d, key, default=None):
+            if not isinstance(d, dict):
+                return default
+            if key in d:
+                return d[key]
+            lk = key.lower()
+            for k in d.keys():
+                if str(k).lower() == lk:
+                    return d[k]
+            return default
+
+        # --- read UTF-16 and extract JSON blob ---
+        with open(path, "r", encoding="utf-16") as fh:
+            txt = fh.read()
+
+        l = txt.find("{")
+        if l < 0:
+            raise ValueError("Cannot locate JSON start in session file")
+
+        depth, r = 0, None
+        for i, ch in enumerate(txt[l:], l):
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+            if depth == 0:
+                r = i
+                break
+        if r is None:
+            raise ValueError("Cannot locate JSON end in session file")
+
+        sess = json.loads(txt[l:r + 1])
+
+        measurements = get_ci(sess, "Measurements") or get_ci(sess, "measurements") or []
+
+        def extract_array(values_list, desc: str):
+            target = desc.lower()
+            for v in values_list:
+                d = (get_ci(v, "Description", "") or get_ci(v, "description", "")).lower()
+                if d != target:
+                    continue
+
+                arr = get_ci(v, "DataValues") or get_ci(v, "datavalues")
+                if arr is None:
+                    return None
+
+                # PalmSens often stores list of dicts: [{"v": 123.4}, ...]
+                if isinstance(arr, list) and arr and isinstance(arr[0], dict):
+                    out = []
+                    for dct in arr:
+                        if "v" in dct:
+                            out.append(float(dct["v"]))
+                        elif "V" in dct:
+                            out.append(float(dct["V"]))
+                        else:
+                            # fallback: first numeric value in dict
+                            found = False
+                            for vv in dct.values():
+                                try:
+                                    out.append(float(vv))
+                                    found = True
+                                    break
+                                except Exception:
+                                    pass
+                            if not found:
+                                return None
+                    return np.array(out, dtype=float)
+
+                return np.array(arr, dtype=float)
+
+            return None
+
+        dfs, titles = [], []
+
+        for meas in measurements:
+            eis_list = get_ci(meas, "EISDataList") or get_ci(meas, "eisdatalist")
+            if not eis_list:
+                continue
+
+            title = get_ci(meas, "Title") or get_ci(meas, "title") or "EIS"
+
+            for eis in eis_list:
+                ds = get_ci(eis, "Dataset") or get_ci(eis, "dataset")
+                if not ds:
+                    continue
+
+                values = get_ci(ds, "Values") or get_ci(ds, "values")
+                if not values:
+                    continue
+
+                # IMPORTANT: do NOT use `or` with numpy arrays
+                freq = extract_array(values, "Frequency")
+                if freq is None:
+                    freq = extract_array(values, "Freq")
+
+                zre = extract_array(values, "ZRe")
+                if zre is None:
+                    zre = extract_array(values, "Zreal")
+
+                zim = extract_array(values, "ZIm")
+                if zim is None:
+                    zim = extract_array(values, "Zimag")
+
+                if freq is None or zre is None or zim is None:
+                    continue
+                if not (len(freq) == len(zre) == len(zim)):
+                    continue
+
+                # optional: flip if imag is negative (depends on export)
+                # if np.nanmedian(zim) < 0:
+                #     zim = -zim
+
+                df = pd.DataFrame({
+                    "Index": np.arange(len(freq), dtype=int),
+                    "Frequency": freq,
+                    "ZRe": zre,
+                    "ZIm": zim,
+                })
+
+                dfs.append(df)
+                titles.append(title)
+
+        if not dfs:
+            raise ValueError(
+                "No EIS datasets found in session. "
+                "Expected measurements[*].eisdatalist[*].dataset.values with Frequency/ZRe/ZIm."
+            )
+
+        return dfs, titles
+
+
     def import_file(self):
-        """
-        User picks a single CSV or Excel. We assume the first row has headers,
-        so we do header=0. If your data uses commas as decimals, add decimal=','.
-        """
+        import os
+        import pandas as pd
+        from tkinter import messagebox, filedialog, Toplevel, Listbox, Button
+
         self.filepath = filedialog.askopenfilename(
-            filetypes=[("CSV files", "*.csv"), ("Excel files", "*.xlsx;*.xls")]
+            filetypes=[
+                ("PalmSens session", "*.pssession"),
+                ("CSV files", "*.csv"),
+                ("Excel files", "*.xlsx;*.xls"),
+                ("All files", "*.*"),
+            ]
         )
         if not self.filepath:
             return
 
         self.file_label.config(text=self.filepath)
+
+        ext = os.path.splitext(self.filepath)[1].lower()
+
         try:
-            if self.filepath.lower().endswith(".csv"):
-                # If your decimals are normal dots, no change needed.
-                # If your decimals are commas, you might do: decimal=','
+            if ext == ".pssession":
+                dfs, titles = self.load_pssession_eis(self.filepath)
+
+                # If only one dataset, just use it
+                if len(dfs) == 1:
+                    self.df = dfs[0]
+                    self.file_label.config(text=f"{self.filepath}  |  {titles[0]}")
+                    return
+
+                # Otherwise: simple picker window
+                chosen = {"i": 0}
+
+                win = Toplevel(self.master)
+                win.title("Select EIS dataset in session")
+
+                lb = Listbox(win, width=80, height=min(20, len(titles)))
+                for i, t in enumerate(titles):
+                    lb.insert("end", f"{i+1}: {t}")
+                lb.selection_set(0)
+                lb.pack(padx=10, pady=10, fill="both", expand=True)
+
+                def on_ok():
+                    sel = lb.curselection()
+                    if sel:
+                        chosen["i"] = int(sel[0])
+                    win.destroy()
+
+                Button(win, text="Use selected", command=on_ok).pack(pady=10)
+                win.grab_set()
+                win.wait_window()
+
+                self.df = dfs[chosen["i"]]
+                self.file_label.config(text=f"{self.filepath}  |  {titles[chosen['i']]}")
+
+            elif ext == ".csv":
                 self.df = pd.read_csv(self.filepath, header=0)
+
             else:
                 self.df = pd.read_excel(self.filepath, header=0)
+
         except Exception as e:
             messagebox.showerror("File Error", f"Could not read file: {e}")
             self.df = None
 
+
     def run_analysis(self):
+        from tkinter import messagebox
+
         if self.df is None or self.df.empty:
             messagebox.showwarning("No Data", "Please import a valid file first.")
             return
 
         selected_option = self.clicked.get()
-        if selected_option == "EIS Analysis":
-            try:
-                saving_folder = filedialog.askdirectory(title="Select folder to save EIS results")
-                if not saving_folder:
-                    messagebox.showwarning("No folder", "Analysis canceled.")
-                    return
+        if selected_option != "EIS Analysis":
+            return
 
-                # Suppose from your data screenshot:
-                #   Column A: Index
-                #   Column B: Frequency
-                #   Column C: Z' (Ω)
-                #   Column D: -Z'' (Ω)
-                #   ...
-                # That means: real_col=3, imag_col=4 (1-based indices).
-                # If your actual data starts on row 2 (since row 1 was headers),
-                # often you do values_row_start=1 or 2 depending on how you want to skip rows.
-                # Try values_row_start=1 if your data is now row 0-based after header=0.
+        try:
+            # For your current files: Z' is col 3, -Z'' is col 4 (1-based)
+            # Keep your current settings
+            self.eis_results = Analysis_EIS(
+                df=self.df,
+                values_row_start=1,
+                real_col=3,
+                imag_col=4,
+                x_start=None, x_end=None,
+                y_start=None, y_end=None,
+                unit="Ω",
+                circle_pt1_index=0,
+                circle_pt2_index=0,
+                saving_folder=None,      # <-- IMPORTANT: don't ask user now
+                show_plot=True,          # <-- show the plot now
+                return_fig=True          # <-- keep fig so we can save later
+            )
 
-                result = Analysis_EIS(
-                    df=self.df,
-                    values_row_start=1,   # Don't skip any additional lines now that header=0
-                    real_col=3,           # If Z' is the 3rd column in 1-based indexing
-                    imag_col=4,           # If -Z'' is the 4th column
-                    x_start=None,
-                    x_end=None,
-                    y_start=None,
-                    y_end=None,
-                    unit="Ω",
-                    circle_pt1_index=0,
-                    circle_pt2_index=0,
-                    saving_folder=saving_folder
-                )
-                messagebox.showinfo("Success", f"EIS analysis done. Plot at {result['plot_path']}")
-            except Exception as e:
-                messagebox.showerror("Error", str(e))
+            self.save_button.config(state=tk.NORMAL)
+            messagebox.showinfo("Success", "EIS analysis done (plot shown). You can now click 'Save Results'.")
+
+        except Exception as e:
+            messagebox.showerror("Error", str(e))
+            self.eis_results = None
+            self.save_button.config(state=tk.DISABLED)
+
+    def save_results(self):
+        import os
+        import csv
+        from tkinter import messagebox, filedialog, simpledialog
+
+        if not self.eis_results:
+            messagebox.showwarning("No Results", "Run the analysis first.")
+            return
+
+        save_dir = filedialog.askdirectory(title="Select folder to save EIS results")
+        if not save_dir:
+            return
+
+        base_name = simpledialog.askstring("File name", "Enter a base file name (no extension):")
+        if not base_name:
+            return
+
+        # 1) Save plot
+        pdf_path = os.path.join(save_dir, f"{base_name}_EIS_plot.pdf")
+
+        fig = self.eis_results.get("fig", None)
+        if fig is not None:
+            fig.savefig(pdf_path, bbox_inches="tight")
+        else:
+            # fallback: re-run analysis silently to regenerate a fig
+            tmp = Analysis_EIS(
+                df=self.df,
+                values_row_start=1,
+                real_col=3,
+                imag_col=4,
+                unit=self.eis_results.get("unit", "Ω"),
+                circle_pt1_index=0,
+                circle_pt2_index=0,
+                saving_folder=None,
+                show_plot=False,
+                return_fig=True
+            )
+            tmp["fig"].savefig(pdf_path, bbox_inches="tight")
+
+        # 2) Save numeric results (csv)
+        csv_path = os.path.join(save_dir, f"{base_name}_EIS_results.csv")
+
+        circle = self.eis_results.get("circle") or {}
+        linear = self.eis_results.get("linear") or {}
+
+        with open(csv_path, "w", newline="", encoding="utf-8") as f:
+            w = csv.writer(f)
+            w.writerow(["Metric", "Value"])
+            w.writerow(["Diameter (D)", self.eis_results.get("diameter")])
+            w.writerow(["Unit", self.eis_results.get("unit")])
+
+            w.writerow([])
+            w.writerow(["Semicircle fit", ""])
+            w.writerow(["x_start (left intercept)", circle.get("x_start")])
+            w.writerow(["x_end (right intercept)", circle.get("x_end")])
+            w.writerow(["X_c", circle.get("X_c")])
+            w.writerow(["R", circle.get("R")])
+            w.writerow(["D", circle.get("D")])
+
+            w.writerow([])
+            w.writerow(["Linear tail fit", ""])
+            w.writerow(["Slope", linear.get("slope")])
+            w.writerow(["Intercept", linear.get("intercept")])
+            w.writerow(["R2", linear.get("r2")])
+
+        messagebox.showinfo(
+            "Saved",
+            f"Saved:\n{pdf_path}\n{csv_path}"
+        )
+
+
 
 class Custom_Plot_App:
     def __init__(self,master):
@@ -457,7 +1025,9 @@ class DPVApp:
 
         # Variable to store the directory path for saving results
         self.save_directory = None
+        self.last_analysis_option = None  # which analysis actually produced the current results
         self.analysis_results = None  # Store analysis results
+        self.deconv_results = None        # populated by Peak Deconvolution
         self.filepath = None
         self.blank_filepath = None
 
@@ -598,125 +1168,274 @@ class DPVApp:
 
     def _parse_peak_region_string(self, txt: str) -> dict | None:
         """
-        Convert the free-text field into the dict expected by Analysis_DPV.
-        Returns None if the field is blank.
+        Accept either:
+        - Global windows:      "0.78-0.88"  or  "0.78-0.88,0.90-0.92"
+        - Per-analyte windows: "HX:0.78-0.88; UA:0.32-0.40,0.82-0.92"
+        - Explicit global:     "ALL:0.78-0.88"
+        Returns dict like {"ALL":[(0.78,0.88)]} or {"HX":[...], "UA":[...]}
         """
         import re
         txt = txt.strip()
         if not txt:
-            return None                   # user left it blank → analyze everything
+            return None
 
-        regions = {}
-        for chunk in txt.split(';'):
-            if ':' not in chunk:
-                continue
-            name, ranges = chunk.split(':', 1)
+        def parse_windows(ranges: str):
             windows = []
-            for r in re.split(r'[,\s]+', ranges.strip()):
-                if '-' in r:
+            # allow commas, spaces, semicolons between ranges
+            for part in re.split(r'[,\s]+', ranges.strip().replace(";", ",")):
+                part = part.strip()
+                if not part:
+                    continue
+                if '-' in part:
                     try:
-                        lo, hi = map(float, r.split('-', 1))
+                        lo, hi = map(float, part.split('-', 1))
                         windows.append((lo, hi))
                     except ValueError:
                         pass
-            if windows:
-                regions[name.strip()] = windows
+            return windows
+
+        # ---- NEW: if user did NOT type ":" anywhere => treat as GLOBAL ----
+        if ":" not in txt:
+            wins = parse_windows(txt)
+            if wins:
+                regions = {"ALL": wins}
+                print(f"[DBG] peak_regions parsed as GLOBAL: {regions}")
+                return regions
+            return None
+
+        # ---- otherwise parse name:ranges pairs like before ----
+        regions = {}
+        for chunk in txt.split(';'):
+            chunk = chunk.strip()
+            if not chunk or ':' not in chunk:
+                continue
+            name, ranges = chunk.split(':', 1)
+            name = name.strip()
+            wins = parse_windows(ranges)
+            if wins and name:
+                regions[name] = wins
+
+        print(f"[DBG] peak_regions parsed: {regions or None}")
         return regions or None
 
-    # ---------------------------------------------------------
-    # robust .pssession loader  (measurement‑level metadata)
-    # ---------------------------------------------------------
+
     def load_pssession(self, path: str) -> tuple[pd.DataFrame, list[str]]:
         """
         df      – numeric columns  V, µA, V_2, µA_2 …  (ready for Analysis_DPV)
         tokens  – one metadata token per curve, e.g.
-                ['pLM_HX_D29_60µM_DPV', 'pLM_HX_D29_60µM_DPV', …]
+                ['pLM_HX-D22_0µM_DPV', ...]
         """
-        import json, re, pandas as pd
+        import json, re, os, pandas as pd
 
-        # ── pull the JSON header out of the .pssession file ──────────────────────
+        def _defaults_from_filename(ps_path: str) -> tuple[str, str]:
+            """
+            Infer (electrode_default, analyte_default) from the session filename.
+
+            Heuristics:
+            - split filename on '.', '_' and whitespace (keep hyphens inside tokens)
+            - electrode = last token BEFORE we hit a digit-bearing token (same logic as before)
+            - analyte   = first "alpha-ish" token (len>=2, no digits) that is not electrode and not filler,
+                        preferring tokens BEFORE the electrode.
+            """
+            base = os.path.basename(ps_path)
+            base = re.sub(r"\.pssession$", "", base, flags=re.I)
+
+            # strip leading "1." / "2." etc (common PalmSens export naming)
+            base = re.sub(r"^\s*\d+\.", "", base).strip()
+
+            # tokens (keep hyphen inside token; split on . _ whitespace)
+            toks = [t for t in re.split(r"[._\s]+", base) if t]
+            # drop pure numeric leading token(s)
+            while toks and re.fullmatch(r"\d+", toks[0]):
+                toks.pop(0)
+
+            fillers = {
+                "ALL", "DAYS", "DAY", "DATA", "MEAS", "MEASUREMENT",
+                "PBS", "PB", "PBM", "BUFFER", "DONOR", "CTRL", "CONTROL",
+                "DPV", "EIS", "CV", "SWV", "CA", "OCP",
+            }
+
+            # electrode: last token before first digit-bearing token
+            electrode = "UNK"
+            electrode_idx = None
+            for i, tok in enumerate(toks):
+                if any(ch.isdigit() for ch in tok):
+                    break
+                electrode = tok
+                electrode_idx = i
+
+            # analyte: prefer tokens before electrode
+            def good_analyte(tok: str) -> bool:
+                if any(ch.isdigit() for ch in tok):
+                    return False
+                if len(tok) < 2:
+                    return False
+                if tok.upper() in fillers:
+                    return False
+                return True
+
+            analyte = "UNK"
+            if electrode_idx is None:
+                candidates = [t for t in toks if t != electrode and good_analyte(t)]
+            else:
+                pre  = toks[:electrode_idx]
+                post = toks[electrode_idx + 1:]
+                candidates_pre  = [t for t in pre  if t != electrode and good_analyte(t)]
+                candidates_post = [t for t in post if t != electrode and good_analyte(t)]
+                candidates = candidates_pre if candidates_pre else candidates_post
+
+            if candidates:
+                analyte = candidates[0].upper()
+
+            return electrode, analyte
+
+        def _token_from_title(title: str, default_electrode: str, default_analyte: str) -> tuple[str, str, str]:
+            """
+            Parse electrode, analyte(+optional day), concentration from a PalmSens measurement title.
+            If title doesn't contain electrode/analyte (common!), fall back to file defaults.
+
+            Returns (electrode, analyte_label, conc_str)
+            """
+            # strip leading "1." / "2." etc.
+            t = re.sub(r'^\s*\d+\.\s*', '', title).strip()
+
+            # electrode: last purely non-numeric dot-separated part before any digit-bearing part
+            parts = [p.strip() for p in re.split(r'[._]', t) if p.strip()]
+            electrode = "UNK"
+            for tok in parts:
+                if any(ch.isdigit() for ch in tok):
+                    break
+                electrode = tok
+
+            # day detection (Day 10, D18, D22 etc.)
+            dmatch = re.search(r'(?:DAY|D)\s*([0-9]{1,3})(?!\d)', t, flags=re.I)
+            day_str = dmatch.group(1) if dmatch else None
+
+            # concentration detection:
+            # 1) normal: <number><unit> where unit in nM, µM/uM, mM
+            conc_matches = list(re.finditer(r'(\d+(?:[.,]\d+)?)\s*([nµu]M|mM)\*?', t, flags=re.I))
+            if conc_matches:
+                m = conc_matches[-1]
+                val = m.group(1).replace(',', '.')
+                unit_raw = m.group(2)
+                unit_raw_low = unit_raw.lower()
+                if unit_raw_low.startswith(('µ', 'u')):
+                    unit = 'µM'
+                elif unit_raw_low.startswith('n'):
+                    unit = 'nM'
+                else:
+                    unit = 'mM'
+                conc_str = f"{val}{unit}"
+            else:
+                # 2) fallback: bare number like "100" or "100 [1]" → assume µM (better than forcing 0µM)
+                nm = re.search(r'(\d+(?:[.,]\d+)?)', t)
+                if nm:
+                    val = nm.group(1).replace(',', '.')
+                    conc_str = f"{val}µM"
+                else:
+                    conc_str = "0µM"
+
+            # analyte detection near concentration (if present)
+            analy = "UNK"
+            bad_words = {"IN", "PBS", "PB", "PBM", "BUFFER", "DONOR", "T"}
+
+            if conc_matches:
+                m = conc_matches[-1]
+                tail = t[m.end():]
+                ama = re.search(r'([A-Za-z]{1,15})', tail)
+                if ama:
+                    cand = ama.group(1).upper()
+                    if cand not in bad_words:
+                        analy = cand
+
+                if analy == "UNK":
+                    pre = t[:m.start()]
+                    bma = re.search(r'([A-Za-z]{1,15})[-_\s]*$', pre)
+                    if bma:
+                        cand = bma.group(1).upper()
+                        if cand not in bad_words:
+                            analy = cand
+
+            # Only mark BUFFER/BLANK if explicitly stated (do NOT use "DAY" as blank heuristic)
+            if analy == "UNK":
+                if re.search(r"\b(BUFFER|PBS|PBM|PB)\b", t, flags=re.I):
+                    analy = "BUFFER"
+                elif re.search(r"\b(BLANK|CONTROL|CTRL)\b", t, flags=re.I):
+                    analy = "BLANK"
+
+            # apply fallbacks (this is the key fix)
+            if electrode == "UNK" and default_electrode and default_electrode != "UNK":
+                electrode = default_electrode
+            if analy == "UNK" and default_analyte and default_analyte != "UNK":
+                analy = default_analyte
+
+            # append day if we have one and analyte isn't unknown
+            if day_str and analy != "UNK":
+                analy_label = f"{analy}-D{day_str}"
+            else:
+                analy_label = analy
+
+            return electrode, analy_label, conc_str
+
+        # ── pull JSON out of .pssession (UTF-16) ────────────────────────────────
         with open(path, "r", encoding="utf-16") as fh:
             txt = fh.read()
 
         l = txt.find("{")
         depth = 0
+        r = None
         for i, ch in enumerate(txt[l:], l):
             depth += (ch == "{") - (ch == "}")
             if depth == 0:
                 r = i
                 break
-        sess = json.loads(txt[l : r + 1])
+        if r is None:
+            raise ValueError("Cannot locate JSON header in session")
 
-        # ── iterate over all DPV measurements ────────────────────────────────────
+        sess = json.loads(txt[l:r + 1])
+
+        # ---- NEW: infer defaults from filename (and optionally session Name) ----
+        default_electrode, default_analyte = _defaults_from_filename(path)
+
+        # if session has a helpful name/title, let it override analyte default
+        sess_name = (sess.get("Name") or sess.get("Title") or "").strip()
+        if sess_name:
+            # if filename analyte is still UNK, try session name for analyte
+            if default_analyte == "UNK":
+                _, a2 = _defaults_from_filename(sess_name)
+                if a2 != "UNK":
+                    default_analyte = a2
+
+        print(f"[DBG] session defaults: electrode={default_electrode!r} analyte={default_analyte!r}")
+
+        # ── iterate over DPV measurements ───────────────────────────────────────
         cols, tokens = {}, []
-        col_idx = 1                                           # V_2 / µA_2 suffixes
+        col_idx = 1
 
-        for meas in sess["Measurements"]:
-            if "METHOD_ID=DPV" not in meas.get("Method", "").upper():
+        for meas in sess.get("Measurements", []):
+            # be permissive; accept anything that mentions DPV
+            method_str = (meas.get("Method") or meas.get("Title") or meas.get("Name") or "")
+            if "DPV" not in method_str.upper():
                 continue
 
             title = meas.get("Title") or meas.get("Name") or ""
+            electrode, analy_label, conc_str = _token_from_title(title, default_electrode, default_analyte)
+
+            token = f"{electrode}_{analy_label}_{conc_str}_DPV"
             print(f"[DBG] meas title: {title!r}")
-            body  = title.split(". ", 1)[-1]                  # drop leading “1. ”
-            elec  = body.split("_", 1)[0] if "_" in body else "UNK"
-
-            # ── 1) first try the special  D<day>.<conc><unit>*  pattern ─────────
-            #     e.g.  “…D29.60uM* HX‑repeat…”
-            m_special = re.search(
-                r"D(?P<day>\d+)[.,](?P<val>\d+(?:[.,]\d+)?)(?P<unit>[munpµ]M)\*?",
-                body, flags=re.I,
-            )
-
-            if m_special:
-                day      = m_special.group("day")
-                val_txt  = m_special.group("val").replace(".", ",")      # keep comma
-                raw_unit = m_special.group("unit")
-                unit     = "µM" if raw_unit.lower().startswith(("u", "µ")) else "mM"
-                conc_str = f"{val_txt}{unit}"
-
-                # analyte = first word after the concentration
-                tail  = body[m_special.end():]
-                ama   = re.search(r"([A-Za-z]{1,15})", tail)
-                ana   = (ama.group(1) if ama else "UNK").upper()
-
-                analyte_label = f"{ana}_D{day}"               # ← HX_D29
-
-            else:
-                # ── 2) generic patterns  HX_50µM  or  50µM_HX ─────────────────
-                m_generic = (
-                    re.search(
-                        r"(?P<ana>[A-Za-z]+)[\s*_\-]*(?P<val>\d+(?:[.,]\d+)?)(?P<unit>[munpµ]M)\*?",
-                        body, flags=re.I,
-                    )
-                    or re.search(
-                        r"(?P<val>\d+(?:[.,]\d+)?)(?P<unit>[munpµ]M)\*?[\s*_\-]*(?P<ana>[A-Za-z]+)",
-                        body, flags=re.I,
-                    )
-                )
-                if m_generic:
-                    val_txt = m_generic.group("val").replace(".", ",")
-                    raw_unit= m_generic.group("unit")
-                    unit    = "µM" if raw_unit.lower().startswith(("u", "µ")) else "mM"
-                    conc_str= f"{val_txt}{unit}"
-                    analyte_label = m_generic.group("ana").upper()
-                else:
-                    conc_str      = "0µM"
-                    analyte_label = "UNK"
-
-            token = f"{elec}_{analyte_label}_{conc_str}_DPV"
             print(f"[DBG] token produced: {token}")
 
-            # ── add every curve belonging to this measurement ───────────────────
             for curve in meas.get("Curves", []):
                 raw = curve.get("RawDataArray") or {}
-                X   = raw.get("Potential") or raw.get("X")
-                Y   = raw.get("Current")   or raw.get("Y")
+                X = raw.get("Potential") or raw.get("X")
+                Y = raw.get("Current")   or raw.get("Y")
 
-                if X is None or Y is None:                   # PalmSens 3 fallback
+                if X is None or Y is None:
                     xb = curve.get("XAxisDataArray") or {}
                     yb = curve.get("YAxisDataArray") or {}
-                    X  = xb.get("DataValues");  Y = yb.get("DataValues")
-                    if X and isinstance(X[0], dict):         # dict‑style arrays
+                    X  = xb.get("DataValues")
+                    Y  = yb.get("DataValues")
+                    if X and isinstance(X[0], dict):
                         X = [float(d["V"]) for d in X]
                         Y = [float(d["V"]) for d in Y]
 
@@ -800,7 +1519,7 @@ class DPVApp:
 
             # 1) split into:  (row-0) titles  (row-1) V/µA header  (row-2…) numeric data
             title_row   = df_raw.iloc[0]
-            header_row  = df_raw.iloc[1].fillna(method='ffill')       # 'V' / 'µA' repeats
+            header_row  = df_raw.iloc[1].ffill()                      # 'V' / 'µA' repeats
             df          = df_raw.iloc[2:].reset_index(drop=True)
             df.columns  = [str(c) for c in header_row]                # keep 'V' 'µA' …
 
@@ -1226,6 +1945,8 @@ class DPVApp:
 
     def run_analysis(self):
         if not self.filepath:
+            # Always refresh peak_regions from the text field so re-import is not required
+            self.peak_regions = self._parse_peak_region_string(self.peak_entry.get())
             messagebox.showwarning("Warning", "Please select a file first.")
             return
 
@@ -1341,31 +2062,78 @@ class DPVApp:
         self.display_t_test_results(self.analysis_results)
         return self.analysis_results
     
-    def _windows_for_analyte(self, analyte_label: str):
+    # def _windows_for_analyte(self, analyte_label: str):
+    #     """
+    #     Return the window‐list for this analyte, or for the special key 'all'
+    #     (case‐insensitive) if present.  This lets you write ALL:0.65-0.90
+    #     and have it apply to every curve.
+    #     """
+    #     if not self.peak_regions:
+    #         return None
+
+    #     # 1) case‐insensitive 'all' catch-all
+    #     for key, winlist in self.peak_regions.items():
+    #         if key.lower() == "all":
+    #             return winlist
+
+    #     # 2) otherwise, look for a matching analyte key
+    #     for key, winlist in self.peak_regions.items():
+    #         if key.lower() in analyte_label.lower():
+    #             return winlist
+
+    #     return None
+
+    def _windows_for_analyte(self, analyte: str):
         """
-        Return the window‐list for this analyte, or for the special key 'all'
-        (case‐insensitive) if present.  This lets you write ALL:0.65-0.90
-        and have it apply to every curve.
+        Returns windows for analyte, but if a global key exists it ALWAYS wins.
+
+        Global keys supported (case-insensitive):
+        ALL, *, GLOBAL
         """
-        if not self.peak_regions:
+        import re
+
+        regions = getattr(self, "peak_regions", None)
+        if not regions:
             return None
 
-        # 1) case‐insensitive 'all' catch-all
-        for key, winlist in self.peak_regions.items():
-            if key.lower() == "all":
-                return winlist
+        # normalize region keys once
+        reg_up = {str(k).upper().strip(): v for k, v in regions.items()}
 
-        # 2) otherwise, look for a matching analyte key
-        for key, winlist in self.peak_regions.items():
-            if key.lower() in analyte_label.lower():
-                return winlist
+        # ---- GLOBAL ALWAYS APPLIES ----
+        for gk in ("ALL", "*", "GLOBAL"):
+            if gk in reg_up:
+                return reg_up[gk]
+
+        # ---- if no global: do analyte matching ----
+        if analyte is None:
+            return None
+
+        raw = str(analyte).strip()
+        if not raw:
+            return None
+
+        # if token contains underscores like "pLM_HX-D22" -> take last chunk
+        if "_" in raw:
+            raw = raw.split("_")[-1]
+
+        a_up = raw.upper().strip()
+
+        # strip day suffix: HX-D10 / HX_D10 / HX DAY 10 -> HX
+        a_base = re.sub(r'(?i)(?:[-_\s]*(?:DAY|D)\s*\d{1,3})\b', '', a_up).strip()
+
+        if a_up in reg_up:
+            return reg_up[a_up]
+        if a_base in reg_up:
+            return reg_up[a_base]
 
         return None
+
+
     
     def _show_deconv_results_table(self, peak_dicts):
         """
         Render a ttk.Treeview table:
-            Entry | Analyte | Peak | Center (V) | Amplitude (µA) | Width (V)
+            Entry | Curve | Analyte | Peak | Center (V) | Amplitude (µA) | Width (V)
 
         Each row corresponds to ONE Gaussian (so every curve produces 2 rows).
         """
@@ -1383,22 +2151,33 @@ class DPVApp:
         frame = ttk.Frame(win, padding=4)
         frame.pack(fill="both", expand=True)
 
-        # Treeview with scrollbars
-        cols = ("entry", "analyte", "peak", "center", "amp", "width")
+        # NOTE: added "entry" as first column
+        cols = ("entry", "curve", "analyte", "peak", "center", "amp", "width")
         tree = ttk.Treeview(frame, columns=cols, show="headings", height=12)
 
         # prettier column headers
         hdr_text = {
-            "entry": "Entry",
+            "entry":  "Entry",
+            "curve":  "Curve",
             "analyte": "Analyte",
-            "peak": "Peak #",              # thin space avoids wrapping
+            "peak":   "Peak #",
             "center": "Center (V)",
-            "amp": "Amplitude (µA)",
-            "width": "Width (V)",
+            "amp":    "Amplitude (µA)",
+            "width":  "Width (V)",
         }
+
         for c in cols:
             tree.heading(c, text=hdr_text[c])
-            tree.column(c, anchor="center", width=110 if c in ("center", "amp", "width") else 80)
+            # give curve label a bit more room
+            if c == "curve":
+                width = 200
+            elif c == "entry":
+                width = 60
+            elif c in ("center", "amp", "width"):
+                width = 120
+            else:
+                width = 90
+            tree.column(c, anchor="center", width=width)
 
         vsb = ttk.Scrollbar(frame, orient="vertical", command=tree.yview)
         hsb = ttk.Scrollbar(frame, orient="horizontal", command=tree.xview)
@@ -1413,22 +2192,30 @@ class DPVApp:
 
         # ─────── populate rows: one per Gaussian ────────────────────────────────
         for rec in peak_dicts:
+            entry_idx = rec.get("Entry", "?")
+            label     = rec.get("Label", f"Entry {entry_idx}")
+            analyte   = rec.get("Analytes", "")
+
+            # Peak 1
             tree.insert(
                 "", "end",
                 values=(
-                    rec["Entry"],
-                    rec["Analytes"],
+                    entry_idx,
+                    label,
+                    analyte,
                     1,
                     f"{rec['Center1']:.5f}",
                     f"{rec['Amp1']:.5g}",
                     f"{rec['Width1']:.5f}",
                 )
             )
+            # Peak 2
             tree.insert(
                 "", "end",
                 values=(
-                    rec["Entry"],
-                    rec["Analytes"],
+                    entry_idx,
+                    label,
+                    analyte,
                     2,
                     f"{rec['Center2']:.5f}",
                     f"{rec['Amp2']:.5g}",
@@ -1439,24 +2226,54 @@ class DPVApp:
 
     def perform_peak_deconvolution(self, filepath, selected_indices):
         """
-        Peak deconvolution using lmfit's two-component Gaussian model.
-        This automatically handles two peaks even if the raw peak finder only sees one.
+        Robust 2-peak deconvolution for overlapped DPV peaks.
+
+        Key changes vs earlier versions:
+        - SEEDING BRANCH: decide if dominant peak is early or late, then force 2nd peak
+        to be searched on the opposite side using a residual (main peak subtracted).
+        - FINAL FIT is simultaneous (Offset + G1 + G2), but with HARD width caps tied to
+        center separation, to prevent "blanket Gaussian covers whole region".
+        - Offset bounds are tight (since we re-zero inside the window).
+        - Smoothing window reduced to avoid merging peaks in sparse DPV sampling.
         """
         import numpy as np
         import matplotlib.pyplot as plt
-        import tkinter as tk
-        from lmfit import Model
-        from scipy.signal import savgol_filter
+        from lmfit import Model, Minimizer
+        from lmfit.models import ConstantModel
+        from scipy.signal import savgol_filter, find_peaks, peak_widths
         from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
         from tkinter import Toplevel, messagebox
         from scipy import sparse
         from scipy.sparse.linalg import spsolve
 
-        data = self.analysis_results['data_array']
-        meta = self.analysis_results['parsed_metadata']
-        regions = self.peak_regions
+        data    = self.analysis_results['data_array']
+        meta    = self.analysis_results['parsed_metadata']
+        regions = getattr(self, "peak_regions", None)
 
-        # Baseline correction using asymmetric least squares (ALS) method
+        n_cols   = data.shape[1]
+        n_curves = n_cols // 2
+
+        print(f"[DBG] deconv: total curves in data = {n_curves} (cols={n_cols})")
+        print(f"[DBG] deconv: selected_indices raw = {selected_indices}")
+
+        # ---- normalize selected_indices -----------------------------------------
+        if not selected_indices:
+            selected_indices = list(range(0, n_cols, 2))
+        else:
+            idxs = [int(i) for i in selected_indices]
+
+            # If user passed curve numbers (0..n_curves-1), convert to column indices.
+            if any(i % 2 == 1 for i in idxs) and (max(idxs, default=-1) < n_curves):
+                idxs = [i * 2 for i in idxs]
+
+            idxs = [i - (i % 2) for i in idxs]               # snap to even
+            idxs = [i for i in idxs if 0 <= i <= n_cols-2]   # clamp
+            selected_indices = sorted(set(idxs))
+
+        print(f"[DBG] deconv: selected_indices normalized = {selected_indices}")
+        print(f"[DBG] deconv: entries = {[i//2 for i in selected_indices]}")
+
+        # ---------------- baseline ------------------------------------------------
         def baseline_als(y, lam=1e5, p=0.01, niter=10):
             L = len(y)
             D = sparse.csc_matrix(np.diff(np.eye(L), 2))
@@ -1467,153 +2284,398 @@ class DPVApp:
                 w = p * (y > z) + (1 - p) * (y < z)
             return z
 
-        # Build a combined two-Gaussian model using lmfit
-        gauss1 = Model(lambda x, amp1, cen1, wid1: amp1 * np.exp(-(x-cen1)**2/(2*wid1**2)), prefix='g1_')
-        gauss2 = Model(lambda x, amp2, cen2, wid2: amp2 * np.exp(-(x-cen2)**2/(2*wid2**2)), prefix='g2_')
-        model = gauss1 + gauss2
+        # ---------------- gaussian ------------------------------------------------
+        def gauss(x, amp, cen, wid):
+            wid = max(1e-12, float(wid))
+            return amp * np.exp(-(x - cen) ** 2 / (2.0 * wid ** 2))
+
+        # ---------------- smoothing for seeding ----------------------------------
+        def smooth_for_seeding(y):
+            n = y.size
+            if n < 5:
+                return y.copy(), None, None
+            odd = n if (n % 2 == 1) else (n - 1)
+            win = min(7, odd)     # IMPORTANT: avoid 11; it merges peaks in sparse DPV
+            poly = min(2, win - 2)
+            return savgol_filter(y, window_length=win, polyorder=poly, mode="interp"), win, poly
+
+        def sigma_from_peakwidth(y_s, V, i, span, dv):
+            try:
+                w_samp = float(peak_widths(y_s, [int(i)], rel_height=0.5)[0][0])
+                fwhm_v = w_samp * dv
+                return max(1e-6, fwhm_v / 2.354820045)
+            except Exception:
+                return max(1e-6, span / 12.0)
+
+        # ---------------- final model (offset + two gaussians) --------------------
+        offset = ConstantModel(prefix="b_")  # b_c
+        g1 = Model(lambda x, amp1, cen1, wid1: gauss(x, amp1, cen1, wid1), prefix="g1_")
+        g2 = Model(lambda x, amp2, cen2, wid2: gauss(x, amp2, cen2, wid2), prefix="g2_")
+        model = offset + g1 + g2
 
         out = []
+
         for idx in selected_indices:
-            V = data[:, idx]
-            I = data[:, idx + 1]
-            mask = ~np.isnan(V) & ~np.isnan(I)
-            V, I = V[mask], I[mask]
+            entry = idx // 2
 
-            # Apply optional window cropping for the analyte
-            wins = self._windows_for_analyte(meta[idx//2]['Analytes']) if regions else None
-            if regions and wins is None:
-                # Skip this curve if windows are defined but none for this analyte
-                continue
-            if wins:
-                sel_mask = np.logical_or.reduce([(V >= lo) & (V <= hi) for lo, hi in wins])
-                V, I = V[sel_mask], I[sel_mask]
-                if V.size == 0:
-                    continue  # no data in the specified window
+            # ------ metadata & label ---------------------------------------------
+            meta_entry   = meta[entry] if entry < len(meta) else {}
+            analyte_name = meta_entry.get("Analytes", f"Entry {entry}") or "UNK"
+            conc_str     = meta_entry.get("Concentration", "")
+            label_data   = f"{analyte_name} – {conc_str}" if conc_str else analyte_name
 
-            if V.size < 5:
-                messagebox.showwarning("Data Error", "Not enough points in region.")
+            # ------ load full curve ----------------------------------------------
+            V_full = data[:, idx]
+            I_full = data[:, idx + 1]
+            keep   = ~np.isnan(V_full) & ~np.isnan(I_full)
+            V_full, I_full = V_full[keep], I_full[keep]
+
+            if V_full.size < 7:
+                print(f"[DBG] SKIP entry {entry}: <7 points after NaN filter ({V_full.size}) label={label_data!r}")
                 continue
 
-            # Baseline correction using ALS
-            baseline = baseline_als(I)
-            y = I - baseline
-            y -= y.min()  # shift baseline to zero
-
-            # Smooth the baseline-corrected data for initial peak estimate
-            ys = savgol_filter(y, 7, 3)
-            # Determine a midpoint to initialze two peak centers on left/right halves
-            mid = 0.5 * (V.max() + V.min())
-            left_mask = V < mid
-            right_mask = V >= mid
-            # Initial guesses for peak centers: max position in each half (fallback to edges)
-            c1_init = V[left_mask][np.argmax(ys[left_mask])] if left_mask.any() else V[0]
-            c2_init = V[right_mask][np.argmax(ys[right_mask])] if right_mask.any() else V[-1]
-            # Initial amplitude guesses at those centers (or half max as fallback)
-            amp1_init = ys[V == c1_init][0] if c1_init in V else ys.max() / 2
-            amp2_init = ys[V == c2_init][0] if c2_init in V else ys.max() / 2
-            # Initial width guess: one-sixth of the total span
-            wid_init = (V.max() - V.min()) / 6
-
-            # Set up parameters with bounds
-            params = model.make_params(
-                g1_amp1=amp1_init, g1_cen1=c1_init, g1_wid1=wid_init,
-                g2_amp2=amp2_init, g2_cen2=c2_init, g2_wid2=wid_init
-            )
-            # Enforce ordering: g1 center on left half, g2 center on right half
-            params['g1_cen1'].min = V.min();  params['g1_cen1'].max = mid
-            params['g2_cen2'].min = mid;     params['g2_cen2'].max = V.max()
-            # Ensure widths are positive
-            params['g1_wid1'].min = 1e-6;    params['g2_wid2'].min = 1e-6
-
-            # Perform the two-Gaussian fit
+            # 1) GLOBAL baseline on full curve
             try:
-                result = model.fit(y, params, x=V, method='leastsq')
+                base = baseline_als(I_full)
             except Exception as e:
-                messagebox.showwarning("Fit Error", str(e))
+                print(f"[DBG] SKIP entry {entry}: baseline_als failed: {e}")
                 continue
 
-            # Extract fitted parameter values
+            Y_full = I_full - base
+
+            # 2) Determine window(s)
+            wins = self._windows_for_analyte(analyte_name) if regions else None
+            print(f"[DBG] entry {entry:02d} idx={idx:02d} label={label_data!r} analyte={analyte_name!r} wins={wins} regions={'yes' if regions else 'no'}")
+
+            if regions and wins is None:
+                print(f"[DBG] entry {entry:02d}: no window found -> using FULL curve")
+                wins = None
+
+            # 3) Crop FIRST
+            if wins:
+                mask = np.logical_or.reduce([(V_full >= lo) & (V_full <= hi) for lo, hi in wins])
+                n_in = int(mask.sum())
+                print(f"[DBG] entry {entry:02d}: window points before={V_full.size} after={n_in}")
+                if n_in < 7:
+                    print(f"[DBG] SKIP entry {entry:02d}: too few points in window ({n_in})")
+                    messagebox.showwarning("Peak Deconvolution", f"{label_data}:\nToo few points in selected window ({n_in}).")
+                    continue
+                V = V_full[mask]
+                Y = Y_full[mask]
+            else:
+                V = V_full
+                Y = Y_full
+
+            # 4) Re-zero inside the window
+            Y = Y - np.nanmin(Y)
+
+            n = V.size
+            vmin, vmax = float(np.min(V)), float(np.max(V))
+            span = max(1e-12, vmax - vmin)
+            dv = float(np.median(np.diff(V))) if V.size > 2 else span
+            dv = max(dv, 1e-12)
+
+            Ys, win_used, poly_used = smooth_for_seeding(Y)
+            y_max = float(np.nanmax(Ys)) if Ys.size else 0.0
+
+            # ---- Peak candidates on smoothed curve
+            prom = max(1e-6, 0.02 * y_max)
+            pk, _ = find_peaks(Ys, prominence=prom, distance=2)
+
+            # Dominant peak index
+            if pk.size > 0:
+                i_main = int(pk[np.argmax(Ys[pk])])
+            else:
+                i_main = int(np.argmax(Ys))
+
+            c_main = float(V[i_main])
+            a_main = float(max(0.0, Ys[i_main]))
+            s_main = sigma_from_peakwidth(Ys, V, i_main, span, dv)
+
+            # Decide if dominant peak is early or late
+            mid_v = 0.5 * (vmin + vmax)
+            dominant_is_left = (c_main <= mid_v)
+
+            # Make a quick main-peak "template" to create a residual for picking peak 2
+            # Keep this template NARROW to avoid erasing the other peak.
+            s_main_t = min(s_main, span / 10.0)
+            main_template = gauss(V, a_main, c_main, s_main_t)
+            resid_seed = np.clip(Ys - main_template, 0.0, None)
+
+            # Force peak 2 to be searched on the opposite side of the dominant peak
+            if dominant_is_left:
+                side_mask = V > (c_main + max(2.0*dv, 0.02*span))
+            else:
+                side_mask = V < (c_main - max(2.0*dv, 0.02*span))
+
+            if np.any(side_mask):
+                i2 = int(np.argmax(resid_seed[side_mask]))
+                i2 = int(np.where(side_mask)[0][i2])
+            else:
+                # fallback if mask is empty
+                i2 = int(np.argmax(resid_seed))
+
+            c_2 = float(V[i2])
+            a_2 = float(max(0.0, resid_seed[i2]))
+            s_2 = sigma_from_peakwidth(resid_seed, V, i2, span, dv)
+
+            # If residual is tiny (second peak very hidden), fallback to "second best" in pk
+            if a_2 < 0.10 * y_max and pk.size >= 2:
+                top2 = pk[np.argsort(Ys[pk])[-2:]]
+                j = int(top2[0]) if int(top2[1]) == i_main else int(top2[1])
+                c_2 = float(V[j])
+                a_2 = float(max(0.0, Ys[j]))
+                s_2 = sigma_from_peakwidth(Ys, V, j, span, dv)
+
+            # Order left/right for stable reporting
+            if c_main <= c_2:
+                c1, a1, s1 = c_main, a_main, s_main
+                c2, a2, s2 = c_2,   a_2,   s_2
+            else:
+                c1, a1, s1 = c_2,   a_2,   s_2
+                c2, a2, s2 = c_main, a_main, s_main
+
+            # -------- HARD anti-blanket constraints derived from peak separation ----
+            delta = max(1e-12, abs(c2 - c1))
+            # If a Gaussian is wider than ~60% of the separation, it WILL start "covering both".
+            wmax_sep = max(3.0 * dv, 0.60 * delta)
+
+            # Also cap by a fraction of full span
+            wmax_span = 0.25 * span
+
+            # Final per-peak max widths
+            wmin = max(1e-6, 0.5 * dv)
+            wmax1 = max(2.0*wmin, min(wmax_sep, wmax_span, 6.0*s1))
+            wmax2 = max(2.0*wmin, min(wmax_sep, wmax_span, 6.0*s2))
+
+            # Center bounds near seeds
+            delta_c = max(3.0 * dv, 0.15 * span)
+
+            # Tight offset bounds (re-zeroed)
+            off_cap = 0.05 * max(1e-12, y_max)
+
+            amp_cap = 10.0 * max(1e-12, y_max)
+
+            # ---- build params
+            params = model.make_params(
+                b_c=0.0,
+                g1_amp1=max(0.0, a1), g1_cen1=c1, g1_wid1=max(wmin, min(s1, wmax1)),
+                g2_amp2=max(0.0, a2), g2_cen2=c2, g2_wid2=max(wmin, min(s2, wmax2)),
+            )
+
+            params["b_c"].min = -off_cap
+            params["b_c"].max =  off_cap
+
+            params["g1_amp1"].min = 0.0
+            params["g2_amp2"].min = 0.0
+            params["g1_amp1"].max = amp_cap
+            params["g2_amp2"].max = amp_cap
+
+            params["g1_cen1"].min = max(vmin, c1 - delta_c)
+            params["g1_cen1"].max = min(vmax, c1 + delta_c)
+            params["g2_cen2"].min = max(vmin, c2 - delta_c)
+            params["g2_cen2"].max = min(vmax, c2 + delta_c)
+
+            params["g1_wid1"].min = wmin
+            params["g2_wid2"].min = wmin
+            params["g1_wid1"].max = wmax1
+            params["g2_wid2"].max = wmax2
+
+            # Separation penalty to avoid collapse
+            sep_min = max(2.0 * dv, 0.01 * span)
+
+            def resid_fn(p):
+                yhat = model.eval(p, x=V)
+                res = (yhat - Y)
+
+                d = p["g2_cen2"].value - p["g1_cen1"].value
+                pen_sep = max(0.0, sep_min - d) * (20.0 * max(1e-12, y_max))
+
+                # Additional penalty if widths try to sit at their max (blanket tendency)
+                pen_w = 0.0
+                pen_w += max(0.0, p["g1_wid1"].value - 0.90 * wmax1) * (10.0 * y_max)
+                pen_w += max(0.0, p["g2_wid2"].value - 0.90 * wmax2) * (10.0 * y_max)
+
+                return np.concatenate([res, np.array([pen_sep + pen_w])])
+
+            # ---- fit
+            print(f"[DBG] entry {entry:02d}: seeds c1={c1:.5f} c2={c2:.5f} delta={delta:.5f} "
+                f"wmax1={wmax1:.5f} wmax2={wmax2:.5f} dominant_is_left={dominant_is_left}")
+
+            try:
+                minner = Minimizer(resid_fn, params)
+                result = minner.minimize(method="leastsq")
+            except Exception as e:
+                print(f"[DBG] SKIP entry {entry:02d}: fit failed for {label_data!r}: {e}")
+                messagebox.showwarning("Fit Error", f"{label_data}:\n{e}")
+                continue
+
             r = result.params
+
             out.append({
-                'Entry': idx // 2,
-                'Analytes': meta[idx // 2]['Analytes'],
-                'Center1': r['g1_cen1'].value, 'Amp1': r['g1_amp1'].value, 'Width1': r['g1_wid1'].value,
-                'Center2': r['g2_cen2'].value, 'Amp2': r['g2_amp2'].value, 'Width2': r['g2_wid2'].value,
+                "Entry"   : entry,
+                "Label"   : label_data,
+                "Analytes": analyte_name,
+                "Concentration": conc_str,
+                "Center1" : r["g1_cen1"].value,
+                "Amp1"    : r["g1_amp1"].value,
+                "Width1"  : r["g1_wid1"].value,
+                "Center2" : r["g2_cen2"].value,
+                "Amp2"    : r["g2_amp2"].value,
+                "Width2"  : r["g2_wid2"].value,
             })
 
-            # Plot the baseline-corrected data and the two Gaussian components
-            fig, ax = plt.subplots(figsize=(5, 3))
-            analyte_name = meta[idx // 2]['Analytes']
-            concentration = meta[idx // 2].get('Concentration', '')
-            label_data = f"{analyte_name} – {concentration}" if concentration else analyte_name
-            ax.plot(V, y, 'b-', label=label_data)
-            ax.plot(V, result.eval_components(x=V)['g1_'], 'r--', label='Gaussian 1')
-            ax.plot(V, result.eval_components(x=V)['g2_'], 'g--', label='Gaussian 2')
-            ax.set_xlabel('Potential (V)')
-            ax.set_ylabel('Current (µA)')
-            ax.legend()
-            # Open a new window for this deconvolution plot
-            win = Toplevel(self.master)
-            win.title(f"Peak Deconvolution: {analyte_name} – {concentration}")
-            FigureCanvasTkAgg(fig, master=win).get_tk_widget().pack(fill='both', expand=True)
+            # ✅ make results available to Save Results
+            self.deconv_results = out
+            if isinstance(self.analysis_results, dict):
+                self.analysis_results["deconv_results"] = out
 
-        # # If any results were collected, show them in a summary window
-        # if out:
-        #     hdr = list(out[0].keys())
-        #     summary = 'Peak Deconvolution Results\n\n' + '  '.join(hdr) + '\n' + '-' * 60 + '\n'
-        #     for row in out:
-        #         summary += '  '.join(str(row[k]) for k in hdr) + '\n'
-        #     result_win = Toplevel(self.master)
-        #     result_win.title('Deconvolution Results')
-        #     txt = tk.Text(result_win, width=80, height=10, wrap=tk.NONE)
-        #     txt.insert('1.0', summary)
-        #     txt.pack(fill='both', expand=True)
+            # ---- plot
+            b  = r["b_c"].value
+            c1f, a1f, s1f = r["g1_cen1"].value, r["g1_amp1"].value, r["g1_wid1"].value
+            c2f, a2f, s2f = r["g2_cen2"].value, r["g2_amp2"].value, r["g2_wid2"].value
+
+            g1_curve = gauss(V, a1f, c1f, s1f)
+            g2_curve = gauss(V, a2f, c2f, s2f)
+
+            fig, ax = plt.subplots(figsize=(5, 3))
+            ax.plot(V, Y, label=label_data)
+            ax.plot(V, np.full_like(V, b), ":", label="Offset")
+            ax.plot(V, g1_curve, "--", label="Gaussian 1")
+            ax.plot(V, g2_curve, "--", label="Gaussian 2")
+
+            ax.set_xlabel("Potential (V)")
+            ax.set_ylabel("Current (µA)")
+            ax.legend()
+
+            win_plot = Toplevel(self.master)
+            win_plot.title(f"Peak Deconvolution (branch-robust): {label_data}")
+            FigureCanvasTkAgg(fig, master=win_plot).get_tk_widget().pack(fill="both", expand=True)
+
+        print(f"[DBG] deconv: finished. results={len(out)} curves")
 
         if out:
             self._show_deconv_results_table(out)
+        else:
+            messagebox.showinfo("Peak Deconvolution", "No curves produced deconvolution results. Check console [DBG] lines.")
+
 
     def save_results(self):
-            if not self.analysis_results:
-                messagebox.showerror("No Results", "No results to save.")
+        import os
+        import datetime
+        import pandas as pd
+        import tkinter as tk
+        from tkinter import filedialog, messagebox
+
+        if not self.analysis_results:
+            messagebox.showerror("No Results", "No results to save.")
+            return
+
+        method = getattr(self, "last_analysis_option", None) or self.clicked.get()
+
+        save_directory = filedialog.askdirectory()
+        if not save_directory:
+            return
+
+        file_name = tk.simpledialog.askstring("File Name", "Enter the file name (no extension):")
+        if not file_name:
+            return
+
+        if not file_name.lower().endswith(".xlsx"):
+            file_name += ".xlsx"
+
+        save_path = os.path.join(save_directory, file_name)
+
+        # ---------- gather what we want to save ----------
+        sheets = {}
+
+        # Info always
+        sheets["Info"] = pd.DataFrame([{
+            "Saved at": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "Analysis method": method,
+        }])
+
+        # Peak Deconvolution
+        if method == "Peak Deconvolution":
+            deconv = getattr(self, "deconv_results", None)
+            if (not deconv) and isinstance(self.analysis_results, dict):
+                deconv = self.analysis_results.get("deconv_results")
+
+            if not deconv:
+                messagebox.showerror(
+                    "Nothing to save",
+                    "Peak Deconvolution was selected, but no deconvolution results were found.\n\n"
+                    "Fix: ensure perform_peak_deconvolution sets self.deconv_results = out"
+                )
                 return
 
-            # Step 1: Prompt the user to select a directory to save the file
-            save_directory = filedialog.askdirectory()
-            if not save_directory:
-                messagebox.showwarning("No Directory Selected", "Please select a directory to save the results.")
-                return
+            rows = []
+            for rec in deconv:
+                entry = rec.get("Entry", "")
+                curve = rec.get("Label", "")
+                analy = rec.get("Analytes", "")
+                conc  = rec.get("Concentration", "")
 
-            # Step 2: Prompt the user to enter just the file name
-            file_name = tk.simpledialog.askstring("File Name", "Enter the file name:")
-            if not file_name:
-                messagebox.showwarning("No Filename", "Please enter a file name to save the results.")
-                return
+                for peak_i in (1, 2):
+                    rows.append({
+                        "Entry": entry,
+                        "Curve": curve,
+                        "Analyte": analy,
+                        "Concentration": conc,
+                        "Peak": peak_i,
+                        "Center (V)": rec.get(f"Center{peak_i}", ""),
+                        "Amplitude (µA)": rec.get(f"Amp{peak_i}", ""),
+                        "Width (V)": rec.get(f"Width{peak_i}", ""),
+                    })
 
-            # Construct the full file path by combining directory, file name, and .csv extension
-            save_path = os.path.join(save_directory, f"{file_name}.csv")
+            sheets["Deconvolution"] = pd.DataFrame(rows)
 
-            # Step 3: Save the results in the selected directory with the constructed file name
-            if 'mean_peak_currents' in self.analysis_results:
-                with open(save_path, 'w') as f:
-                    f.write("Mean Peak Currents,Standard Deviation, Coefficient of Variation\n")
-                    for key in self.analysis_results['mean_peak_currents'].keys():
-                        mean_current = self.analysis_results['mean_peak_currents'][key]
-                        std_dev = self.analysis_results['std_peak_currents'].get(key, "N/A")
-                        cov = self.analysis_results['cov_peak_currents'].get(key, "N/A")
-                        f.write(f"{key},{mean_current},{std_dev},{cov}\n")
-                messagebox.showinfo("Results Saved", f"Results saved to {save_path}")
+        # Standard DPV summary (optional extra sheet if present)
+        if isinstance(self.analysis_results, dict) and "mean_peak_currents" in self.analysis_results:
+            mean = self.analysis_results.get("mean_peak_currents", {}) or {}
+            std  = self.analysis_results.get("std_peak_currents", {}) or {}
+            cov  = self.analysis_results.get("cov_peak_currents", {}) or {}
+            keys = sorted(mean.keys())
+            if keys:
+                sheets["DPV Summary"] = pd.DataFrame([{
+                    "Key": k,
+                    "Mean Peak Current": mean.get(k, ""),
+                    "Standard Deviation": std.get(k, ""),
+                    "Coefficient of Variation": cov.get(k, ""),
+                } for k in keys])
 
-            # Step 4: Save plots if there are any
-            if 'plot_filenames' in self.analysis_results:
-                for key, plot_files in self.analysis_results['plot_filenames'].items():
-                    if isinstance(plot_files, list):  # Handle multiple files
+        # ---------- write Excel ----------
+        try:
+            with pd.ExcelWriter(save_path, engine="openpyxl") as writer:
+                for sheet_name, df in sheets.items():
+                    df.to_excel(writer, sheet_name=sheet_name, index=False)
+        except ModuleNotFoundError:
+            messagebox.showerror(
+                "Save Failed",
+                "Excel export requires openpyxl.\n\nRun:\n  pip install openpyxl"
+            )
+            return
+        except Exception as e:
+            messagebox.showerror("Save Failed", f"Could not save Excel file:\n{e}")
+            return
+
+        messagebox.showinfo("Results Saved", f"Saved:\n{save_path}")
+
+        # ---------- move plots if present ----------
+        if isinstance(self.analysis_results, dict) and "plot_filenames" in self.analysis_results:
+            try:
+                base = os.path.splitext(file_name)[0]
+                for key, plot_files in self.analysis_results["plot_filenames"].items():
+                    if isinstance(plot_files, list):
                         for i, plot_file in enumerate(plot_files):
-                            plot_save_path = os.path.join(save_directory, f"{file_name}_{key}_{i+1}.png")
+                            plot_save_path = os.path.join(save_directory, f"{base}_{key}_{i+1}.png")
                             os.rename(plot_file, plot_save_path)
-                    else:  # Single file case
-                        plot_save_path = os.path.join(save_directory, f"{file_name}_{key}.png")
+                    else:
+                        plot_save_path = os.path.join(save_directory, f"{base}_{key}.png")
                         os.rename(plot_files, plot_save_path)
-                messagebox.showinfo("Plots Saved", "Plots have been saved to the selected directory.")
+            except Exception as e:
+                messagebox.showwarning("Plot Save Warning", f"Saved results, but plot moving failed:\n{e}")
+
 
 
     def load_blank_responses(self, filepath):
@@ -1810,6 +2872,8 @@ class DPVApp:
         text_area.insert(tk.END, result_text)
 
     def plot_selected(self, analysis_option):
+        self.last_analysis_option = analysis_option
+        self.peak_regions = self._parse_peak_region_string(self.peak_entry.get())
         selected_indices = [i * 2 for i, var in enumerate(self.plot_vars) if var.get()]
         print(f"Selected plots for {analysis_option}: {selected_indices}")
 
@@ -1900,7 +2964,8 @@ class DPVApp:
             self, data_array, headers, parsed_metadata,
             save_path, selected_indices=None):
 
-        import matplotlib.pyplot as plt          # local import is fine
+        import numpy as np
+        import matplotlib.pyplot as plt
         plt.figure(figsize=(10, 6))
 
         if selected_indices is None:
@@ -1915,35 +2980,41 @@ class DPVApp:
             potential = potential[keep]
             current   = current[keep]
 
-            # -------- NEW: crop to user-defined window(s) -----------------------
-            meta     = parsed_metadata[i // 2]
-            analyte  = meta['Analytes']
-            #winlist  = self.peak_regions.get(analyte) if getattr(self, "peak_regions", None) else None
+            if potential.size == 0:
+                print(f"[DBG] SKIP curve {i//2}: empty after NaN filter")
+                continue
+
+            # -------- crop to user-defined window(s) ----------------------------
+            meta    = parsed_metadata[i // 2]
+            analyte = meta.get('Analytes', 'UNK')
             winlist = self._windows_for_analyte(analyte)
 
-            # ----------------- DEBUG -----------------
-            print(f"[{i//2:02}] {analyte:<15}  winlist={winlist}")
-            # -----------------------------------------
+            # ----------------- DEBUG (per curve) --------------------------------
+            print(f"[DBG] Plot loop curve={i//2:02d} col={i:02d}: analyte={analyte!r}, winlist={winlist}")
+            if winlist:
+                print(f"      applying {len(winlist)} window(s): {winlist}")
+            elif getattr(self, "peak_regions", None):
+                print(f"      no window found; peak_regions keys={list(self.peak_regions.keys())}")
+            # --------------------------------------------------------------------
 
-            if self.peak_regions and winlist is None:
-                continue                 # ← jump to next curve
+            # If regions were given but analyte has no window, plot the full curve
+            if getattr(self, "peak_regions", None) and winlist is None:
+                print(f"[DBG] curve {i//2}: {analyte} has no defined peak window → plotting full curve.")
 
             if winlist:
                 mask = np.logical_or.reduce(
                     [(potential >= lo) & (potential <= hi) for lo, hi in winlist]
                 )
-
-                # ----- DEBUG #2 -----
-                print(f"      points before={potential.size:4}  after={mask.sum():4}")
-                # --------------------
+                print(f"      points before={potential.size:4d}  after={int(mask.sum()):4d}")
 
                 potential = potential[mask]
                 current   = current[mask]
-                if potential.size == 0:          # nothing falls inside → skip
-                    continue
-            # -------------------------------------------------------------------
 
-            label = f"{analyte} – {meta['Concentration']}"
+                if potential.size == 0:
+                    print(f"[DBG] SKIP curve {i//2}: no points left after windowing")
+                    continue
+
+            label = f"{analyte} – {meta.get('Concentration', '')}"
             plt.plot(potential, current, label=label)
 
         plt.xlabel('Potential (V)')
@@ -1954,7 +3025,6 @@ class DPVApp:
         plt.savefig(save_path)
         plt.close()
 
-
     # --------------------------------------------------------------------------
     # 2)  BASELINE-CORRECTED PLOT
     # --------------------------------------------------------------------------
@@ -1962,9 +3032,11 @@ class DPVApp:
             self, data_array, headers, parsed_metadata,
             save_path, selected_indices=None):
 
+        import numpy as np
         import matplotlib.pyplot as plt
         from scipy import sparse
         from scipy.sparse.linalg import spsolve
+
         plt.figure(figsize=(10, 6))
 
         if selected_indices is None:
@@ -1981,90 +3053,104 @@ class DPVApp:
             return z
 
         for i in selected_indices:
-            potential = data_array[:, i]
-            current   = data_array[:, i + 1]
+            V_full = data_array[:, i]
+            I_full = data_array[:, i + 1]
 
-            keep = ~np.isnan(potential) & ~np.isnan(current)
-            potential = potential[keep]
-            current   = current[keep]
-            if potential.size == 0:
+            keep = ~np.isnan(V_full) & ~np.isnan(I_full)
+            V_full, I_full = V_full[keep], I_full[keep]
+
+            if V_full.size == 0:
+                print(f"[DBG] SKIP curve {i//2}: empty after NaN filter")
                 continue
 
-            # -------- NEW: crop to user-defined window(s) -----------------------
-            meta     = parsed_metadata[i // 2]
-            analyte  = meta['Analytes']
+            # ➊ baseline on the FULL curve
+            baseline = baseline_als(I_full)
+            Y_full   = I_full - baseline
+
+            # ➋ optional window AFTER correction
+            meta    = parsed_metadata[i // 2]
+            analyte = meta.get('Analytes', 'UNK')
             winlist = self._windows_for_analyte(analyte)
 
-            # ----------------- DEBUG -----------------
-            print(f"[{i//2:02}] {analyte:<15}  winlist={winlist}")
-            # -----------------------------------------
+            # ----------------- DEBUG (per curve) --------------------------------
+            print(f"[DBG] Baseline plot curve={i//2:02d} col={i:02d}: analyte={analyte!r}, winlist={winlist}")
+            if winlist:
+                print(f"      applying {len(winlist)} window(s): {winlist}")
+            elif getattr(self, "peak_regions", None):
+                print(f"      no window found; peak_regions keys={list(self.peak_regions.keys())}")
+            # --------------------------------------------------------------------
 
-            if self.peak_regions and winlist is None:
-                continue      # skip unrelated analytes
+            # default is full curve
+            V, Y = V_full, Y_full
+
+            # If regions were given but analyte has no window, plot the full curve
+            if getattr(self, "peak_regions", None) and winlist is None:
+                print(f"[DBG] curve {i//2}: {analyte} has no defined peak window → plotting full curve.")
 
             if winlist:
-                mask = np.logical_or.reduce(
-                    [(potential >= lo) & (potential <= hi) for lo, hi in winlist]
-                )
+                mask = np.logical_or.reduce([(V_full >= lo) & (V_full <= hi) for lo, hi in winlist])
+                print(f"      points before={V_full.size:4d}  after={int(mask.sum()):4d}")
 
-                # ----- DEBUG #2 -----
-                print(f"      points before={potential.size:4}  after={mask.sum():4}")
-                # --------------------
+                V, Y = V_full[mask], Y_full[mask]
 
-                potential = potential[mask]
-                current   = current[mask]
-                if potential.size == 0:
+                if V.size == 0:
+                    print(f"[DBG] SKIP curve {i//2}: no points left after windowing")
                     continue
-            # -------------------------------------------------------------------
 
-            baseline          = baseline_als(current)
-            corrected_current = current - baseline
-
-            label = f"{analyte} – {meta['Concentration']}"
-            plt.plot(potential, corrected_current, label=label)
+            label = f"{analyte} – {meta.get('Concentration', '')}"
+            plt.plot(V, Y, label=label)
 
         plt.xlabel('Potential (V)')
         plt.ylabel('Current (µA)')
         plt.title('Corrected Plots of Potential vs Current')
-        plt.legend(bbox_to_anchor=(1.05, 1), loc='upper left',
-                fontsize='small', ncol=2)
+        plt.legend(bbox_to_anchor=(1.05, 1), loc='upper left', fontsize='small', ncol=2)
         plt.tight_layout()
         plt.savefig(save_path)
         plt.close()
-
         return save_path
 
 
+    # --------------------------------------------------------------------------
+    # 3)  MEAN PEAK CURRENT PLOT
+    # --------------------------------------------------------------------------
     def plot_concentrations_vs_mean_peak_currents(self, mean_peak_currents, base_save_path, selected_indices=None):
+        import os
+        from collections import defaultdict
+        import matplotlib.pyplot as plt
+
         temp_dir = base_save_path
         plot_filenames = []
 
-        analytes_dict = defaultdict(list)  # defaultdict is now imported
-        for key, mean_peak_current in mean_peak_currents.items():
-            concentration, analytes = key
-            analytes_dict[analytes].append((float(concentration[:-2]), mean_peak_current))
+        analytes_dict = defaultdict(list)
+        for key, mean_list in mean_peak_currents.items():
+            conc_str, analytes = key
+            try:
+                # strip units (supports comma decimals)
+                c_val = float(conc_str.replace(',', '.')[:-2])
+            except Exception:
+                continue
+            analytes_dict[analytes].append((c_val, mean_list))
 
         for analytes, data in analytes_dict.items():
             data.sort(key=lambda x: x[0])
-            concentrations, mean_peak_currents = zip(*data)
+            concentrations, mean_lists = zip(*data)  # mean_lists is list of [peak1, peak2, ...]
             plt.figure(figsize=(10, 6))
-            for i, mean_peak_current in enumerate(zip(*mean_peak_currents)):
+            for i, col in enumerate(zip(*mean_lists)):
                 if selected_indices is None or i in selected_indices:
-                    label_str = f"{analytes} - Peak {i+1}"
-                    plt.scatter(concentrations, mean_peak_current_col, label=label_str)
+                    plt.scatter(concentrations, col, label=f"{analytes} - Peak {i+1}")
             plt.xscale('log')
-            plt.xlabel('Concentration (uM)')
-            plt.ylabel('Mean Peak Current')
-            plt.title(f'Mean Peak Currents for Analytes: {analytes}')
+            plt.xlabel('Concentration (µM)')
+            plt.ylabel('Mean Peak Current (µA)')
+            plt.title(f'Mean Peak Currents for: {analytes}')
             plt.legend()
             plt.tight_layout()
 
-            save_path = os.path.join(temp_dir, f"{base_save_path}_{analytes}.png")
-            plt.savefig(save_path)
-            plt.close()
+            save_path = os.path.join(temp_dir, f"{os.path.basename(base_save_path)}_{analytes}.png")
+            plt.savefig(save_path); plt.close()
             plot_filenames.append(save_path)
 
         return plot_filenames
+
 
     def analyze_peak_currents(self,
                             mean_peak_currents: dict,
@@ -2280,9 +3366,6 @@ class DPVApp:
             Ipred = slope * np.log10(c_val) + intercept
             resid = Iobs - Ipred
             data[model_key].append((peak_V, resid))
-            Ipred = slope * np.log10(c_val) + intercept
-            resid = Iobs - Ipred
-            data[model_key].append((peak_V, resid))
 
         # ── draw ──────────────────────────────────────────────────────────────
         plt.figure(figsize=(7,5))
@@ -2311,7 +3394,7 @@ class MainApp:
     def __init__(self, master):
         self.master = master
         master.title("Electrochemical Analysis Software Interface (EASI)")
-        master.geometry("550x300")
+        master.geometry("620x340")
 
         headline_font = tk.font.Font(family="Helvetica", size=18, weight="bold")
 
@@ -2336,6 +3419,7 @@ class MainApp:
                                                           "2. Differential Pulse Voltammetry(DPV) Analysis\n"
                                                           "3. Electrochemical Impedance Spectroscopy(EIS) Analysis\n"
                                                           "4. Customised Plotting Analysis\n"
+                                                          "5. Reference-based Mixture Analysis\n"
                                                           "\n"
                                                           "Please select an option on the right to proceed.",
                                  justify="left", padx=10, pady=10)
@@ -2356,6 +3440,9 @@ class MainApp:
         self.open_plot_button = Button(self.button_frame, text="  Custom Plotting  ", command=self.open_plot)
         self.open_plot_button.grid(row=3, column=0, pady=5)
 
+        self.open_mixture_button = Button(self.button_frame, text="Mixture Analysis", command=self.open_mixture)
+        self.open_mixture_button.grid(row=4, column=0, pady=5)
+
     def open_cv(self):
         new_window = Toplevel(self.master)
         CVApp(new_window)
@@ -2371,6 +3458,10 @@ class MainApp:
     def open_plot(self):
         new_window = Toplevel(self.master)
         Custom_Plot_App(new_window)
+
+    def open_mixture(self):
+        new_window = Toplevel(self.master)
+        MixtureAnalysisApp(new_window)
 
 if __name__ == "__main__":
     root = tk.Tk()
