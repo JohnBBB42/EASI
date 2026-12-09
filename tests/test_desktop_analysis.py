@@ -98,6 +98,19 @@ class DesktopAnalysisTests(unittest.TestCase):
         result["fig"].savefig(self.directory / "saved_later.pdf")
         self.assert_pdf(self.directory / "saved_later.pdf")
 
+    def test_cv_headered_table_keeps_peak_indices_and_numeric_scan_labels(self):
+        signal = self.cv_signal()
+        baseline = Analysis_CV(signal, values_row_start=1, show_plot=False)
+        headered = pd.concat((pd.DataFrame([["Potential", "Current"]]),
+                              pd.DataFrame(signal.to_numpy())), ignore_index=True)
+        result = Analysis_CV(headered, values_row_start=2, show_plot=False)
+        for key in ("E_pa", "E_pc", "raw_i_pa", "raw_i_pc"):
+            self.assertAlmostEqual(result[key], baseline[key])
+        headered[2] = ["Scan"] + ["1"] * len(signal)
+        selected = Analysis_CV(headered, values_row_start=2, scan_column=3,
+                               scan_number=1, show_plot=False)
+        self.assertAlmostEqual(selected["E_pa"], baseline["E_pa"])
+
     def test_cv_explicit_save_creates_directory_and_closes_unneeded_figure(self):
         destination = self.directory / "new" / "results"
         result = Analysis_CV(

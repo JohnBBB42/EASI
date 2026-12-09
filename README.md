@@ -1,64 +1,89 @@
-# Electrochemical_methods
+![EASI: electrochemical analysis, from signals to insight](docs/assets/easi-banner.svg)
 
-Electrochemical program for data analysis
+# EASI · Electrochemical Analysis Software Interface
 
-## Run the desktop application
+**Import measurements. Understand peaks. Separate overlapping responses. Export the evidence.**
 
-Use Python 3.12 or newer. From the repository root on Windows:
+EASI is a Python desktop application for analysing electrical measurements from electrodes. It brings cyclic voltammetry, differential pulse voltammetry, impedance fitting and plotting into one graphical interface.
+
+The newest mode addresses a practical question: **when two known molecules produce one overlapping DPV peak, how much signal comes from each?** Import their separately measured reference curves and the mixture to estimate their contributions.
+
+[Get started](docs/GETTING_STARTED.md) · [Complete user guide](docs/USER_GUIDE.md) · [Mixture method](docs/mixture-analysis.md) · [Troubleshooting](docs/TROUBLESHOOTING.md) · [Developer guide](docs/DEVELOPMENT.md)
+
+## Choose your workspace
+
+| Main-window button | Use it for | Main results |
+| --- | --- | --- |
+| **Open CV Analysis** | Oxidation/reduction peaks in a cyclic voltammogram | Peak potentials, baseline-corrected currents, potential separation, PDF and CSV |
+| **Open DPV Analysis** | Peak finding, summaries, calibration plots and exploratory deconvolution | Peak tables, baseline plots, reports and Excel summaries |
+| **Open EIS Analysis** | A semicircle and, when detected, a linear tail in impedance data | Nyquist fit, semicircle intercepts, diameter and CSV/PDF |
+| **Custom Plotting** | Overlay selected spreadsheet/CSV columns | A labelled PDF plot; the current plotting helper uses a logarithmic x-axis |
+| **Mixture Analysis** | Contributions from two known, overlapping positive DPV responses | Component curves, signal percentages, conditional intervals and Excel/PNG/PDF |
+
+## Start on Windows
+
+Use **PowerShell**, Python **3.11 or newer** with Tk support, and Git. The instructions below use Python 3.12.
 
 ```powershell
+git clone https://github.com/JohnBBB42/EASI.git
+Set-Location EASI
 py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -e .
-.\.venv\Scripts\python.exe -m electrochemical_methods.EASI
+.\.venv\Scripts\python.exe .\run_easi.py
 ```
 
-Choose CV, DPV, or EIS analysis, import a measurement file, and click **Run Analysis**.
-CV and EIS accept PalmSens `.pssession`, CSV, and Excel files and provide a separate
-**Save Results** button for PDF plots and CSV results. DPV exports Excel workbooks,
-including deconvolution results when available.
+You do not need to activate the virtual environment. The desktop installation includes the scientific packages needed by the app; the older, larger `requirements.txt` is retained for legacy compatibility.
 
-The desktop application is separate from the Django and Streamlit web interfaces.
+**Next time**, open PowerShell in your checkout and run:
 
-## To do
-- Amperometry
-- create better user interfae
-- better saving of results
-- EIS and CV automatic parameters
-- Square Wave Voltometry
+```powershell
+.\.venv\Scripts\python.exe .\run_easi.py
+```
 
-Created using [mlops_template](https://github.com/SkafteNicki/mlops_template),
-a [cookiecutter template](https://github.com/cookiecutter/cookiecutter) for getting
-started with Machine Learning Operations (MLOps).
+Already have a working Anaconda environment? See [the existing-environment route](docs/GETTING_STARTED.md#use-an-existing-anaconda-environment).
 
-Other techniques
-Linear Sweep Voltammetry (LSV):
-Sweeps the potential linearly in one direction, providing information similar to CV but in a single sweep.
+For [WSL](docs/GETTING_STARTED.md#from-wsl-open-the-windows-desktop-app) and [Linux/macOS](docs/GETTING_STARTED.md#native-linux-or-macos), use the commands for that shell. A PowerShell prompt beginning with `PS` needs PowerShell syntax.
 
-Normal Pulse Voltammetry (NPV):
-Applies discrete pulses and measures current at the end of each pulse to improve signal discrimination.
+## A two-minute mixture demo
 
-Stripping Voltammetry Techniques:
+```powershell
+.\.venv\Scripts\python.exe .\run_easi.py --demo
+```
 
-Anodic Stripping Voltammetry (ASV): Involves preconcentrating the analyte on the electrode and then oxidizing it.
-Cathodic Stripping Voltammetry (CSV): Similar to ASV but involves reduction for stripping the analyte.
-Adsorptive Stripping Voltammetry (AdSV): Uses adsorption to preconcentrate the analyte before its electrochemical determination.
-Osteryoung Square Wave Voltammetry:
-A variant of SWV optimized for high sensitivity and rapid analysis.
+Or open **Mixture Analysis → Load synthetic example → Fit Mixture**.
 
-Potentiometry:
-Involves measuring the electrode potential under near-zero current conditions, typically using ion-selective electrodes.
+The generated mixture contains **30 µM A + 70 µM B**, with separate **50 µM references**. With the example's fixed noise, EASI recovers about **30.1 µM A + 69.9 µM B**. These are synthetic data, not measurements of 4-OH-PLA or ILA.
 
-Chronoamperometry:
-Monitors the current over time following a potential step to study reaction kinetics.
+![Synthetic mixture: measured response, fitted components, their sum and residuals](docs/assets/mixture-demo.png)
 
-Chronopotentiometry:
-Measures the change in potential over time at a constant current.
+Signal percentage and concentration percentage answer different questions. Different response strengths mean a 30:70 concentration ratio need not produce a 30:70 current ratio.
 
-Galvanostatic Techniques:
-Involves applying a constant current and observing the potential response.
+## How reference separation works
 
-Scanning Electrochemical Microscopy (SECM):
-Provides spatially resolved measurements of electrochemical activity at or near surfaces.
+```mermaid
+flowchart LR
+    A["Pure compound A"] --> P["Match units and potential range"]
+    B["Pure compound B"] --> P
+    M["Measured mixture"] --> P
+    K["Matching blank, or corrected inputs"] --> P
+    P --> F["Fit nonnegative reference scales"]
+    F --> D["Check residuals and reference similarity"]
+    D --> R["Contributions and conditional intervals"]
+    D --> U["Unresolved when separation is unreliable"]
+```
 
-Bulk Electrolysis (Controlled Potential Electrolysis):
-Used for preparative electrochemistry, where a compound is completely oxidized or reduced under a constant potential.
+The existing **Peak Deconvolution** option fits two Gaussian shapes. **Mixture Analysis** uses measured pure-compound shapes and preserves their supplied identities, even when peak positions change order. Read the [full method and assumptions](docs/mixture-analysis.md).
+
+## Explore further
+
+- [Installation, launch commands, WSL and updating](docs/GETTING_STARTED.md)
+- [Every desktop mode, accepted formats and exported files](docs/USER_GUIDE.md)
+- [Mixture backgrounds, percentages, uncertainty and reliability](docs/mixture-analysis.md)
+- [Shell errors, missing modules, file parsing and interpretation](docs/TROUBLESHOOTING.md)
+- [Architecture, Python API, testing, example generation and web prototypes](docs/DEVELOPMENT.md)
+
+## Scientific scope
+
+The software checks computational behaviour using synthetic signals. Experimental quantification still requires matching conditions, appropriate blanks, calibration and validation with known mixtures. Mixture intervals treat references as fixed and exclude reference, electrode and calibration variability. The legacy DPV LOD and t-test tools have additional assumptions described in the user guide.
+
+Only code, documentation and synthetic examples are included in this update. Raw research measurements remain outside the release.

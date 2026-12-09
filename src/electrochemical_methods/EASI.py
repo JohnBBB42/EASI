@@ -70,6 +70,7 @@ from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 from electrochemical_methods.Analysis_CV import Analysis_CV
 from electrochemical_methods.Analysis_DPV import Analysis_DPV
 from electrochemical_methods.Analysis_EIS import Analysis_EIS
+from electrochemical_methods.Mixture_Analysis_App import MixtureAnalysisApp
 from electrochemical_methods.Plotting import Plots_all_imported
 # from electrochemical_methods.EASI_Plotting import (
 #     plot_data_array,
@@ -1518,7 +1519,7 @@ class DPVApp:
 
             # 1) split into:  (row-0) titles  (row-1) V/µA header  (row-2…) numeric data
             title_row   = df_raw.iloc[0]
-            header_row  = df_raw.iloc[1].fillna(method='ffill')       # 'V' / 'µA' repeats
+            header_row  = df_raw.iloc[1].ffill()                      # 'V' / 'µA' repeats
             df          = df_raw.iloc[2:].reset_index(drop=True)
             df.columns  = [str(c) for c in header_row]                # keep 'V' 'µA' …
 
@@ -3393,7 +3394,7 @@ class MainApp:
     def __init__(self, master):
         self.master = master
         master.title("Electrochemical Analysis Software Interface (EASI)")
-        master.geometry("550x300")
+        master.geometry("620x340")
 
         headline_font = tk.font.Font(family="Helvetica", size=18, weight="bold")
 
@@ -3418,6 +3419,7 @@ class MainApp:
                                                           "2. Differential Pulse Voltammetry(DPV) Analysis\n"
                                                           "3. Electrochemical Impedance Spectroscopy(EIS) Analysis\n"
                                                           "4. Customised Plotting Analysis\n"
+                                                          "5. Reference-based Mixture Analysis\n"
                                                           "\n"
                                                           "Please select an option on the right to proceed.",
                                  justify="left", padx=10, pady=10)
@@ -3438,6 +3440,9 @@ class MainApp:
         self.open_plot_button = Button(self.button_frame, text="  Custom Plotting  ", command=self.open_plot)
         self.open_plot_button.grid(row=3, column=0, pady=5)
 
+        self.open_mixture_button = Button(self.button_frame, text="Mixture Analysis", command=self.open_mixture)
+        self.open_mixture_button.grid(row=4, column=0, pady=5)
+
     def open_cv(self):
         new_window = Toplevel(self.master)
         CVApp(new_window)
@@ -3453,6 +3458,10 @@ class MainApp:
     def open_plot(self):
         new_window = Toplevel(self.master)
         Custom_Plot_App(new_window)
+
+    def open_mixture(self):
+        new_window = Toplevel(self.master)
+        MixtureAnalysisApp(new_window)
 
 if __name__ == "__main__":
     root = tk.Tk()

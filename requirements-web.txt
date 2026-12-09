@@ -1,0 +1,5 @@
+# Optional dependencies for the experimental local web interfaces.
+Django>=5.1
+streamlit>=1.40
+python-dotenv>=1.0
+gunicorn>=23; sys_platform != "win32"

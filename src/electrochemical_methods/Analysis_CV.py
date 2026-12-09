@@ -49,7 +49,7 @@ def Analysis_CV(
     # -----------------------------
     # 0) Trim rows if user wants to skip the first few lines
     # -----------------------------
-    df = df.iloc[values_row_start - 1:].copy()
+    df = df.iloc[values_row_start - 1:].copy().reset_index(drop=True)
     df.columns = range(df.shape[1])  # rename columns to 0,1,2,...
 
     # -----------------------------
@@ -58,7 +58,7 @@ def Analysis_CV(
     scan_column = int(scan_column) if scan_column is not None else 0
     if scan_column > 0:
         sc_idx = scan_column - 1
-        df = df[df.iloc[:, sc_idx] == scan_number].reset_index(drop=True)
+        df = df[df.iloc[:, sc_idx].astype(float) == float(scan_number)].reset_index(drop=True)
 
     if df.empty:
         raise ValueError("No data left after applying row_start/scan filter.")

@@ -169,6 +169,17 @@ dmypy.json
 # Cython debug symbols
 cython_debug/
 
+# Local measurements and generated exports are not release assets.
+/output/
+/tmp/
+/CV_data/
+/DPV_data/
+/EIS_data/
+/DPV Data Files/
+/data/raw/*
+!/data/raw/.gitkeep
+/.venv*/
+
 # PyCharm
 #  JetBrains specific template is maintained in a separate JetBrains.gitignore that can
 #  be found at https://github.com/github/gitignore/blob/main/Global/JetBrains.gitignore
